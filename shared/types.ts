@@ -1,0 +1,292 @@
+export type GameMode = 'race_survival' | 'respawn_rush' | 'last_survivor' | 'coop';
+
+export type MapId = 'emerald_lagoon' | 'sunken_ruins' | 'monster_rapids' | 'procedural';
+
+export type BotDifficulty = 'easy' | 'normal' | 'hard';
+
+export type SlabType = 'solid' | 'moving' | 'sinking' | 'checkpoint';
+
+export type PlayerStatus = 'alive' | 'catching' | 'respawning' | 'eliminated' | 'finished';
+
+export type MatchPhase = 'countdown' | 'playing' | 'finishing' | 'ended';
+
+export interface PlayerInput {
+  seq: number;
+  moveX: number; // -1..1 (strafe right positive)
+  moveZ: number; // -1..1 (forward positive in camera yaw space)
+  yaw: number;   // radians
+  jump: boolean;
+  sprint: boolean;
+  shove: boolean;
+}
+
+export interface SlabDefinition {
+  id: string;
+  type: SlabType;
+  /** Base center position */
+  x: number;
+  y: number;
+  z: number;
+  /** Half-extents or full dimensions: width (X), height (Y), depth (Z) */
+  width: number;
+  height: number;
+  depth: number;
+  /** Movement params for 'moving' slabs */
+  moveAxis?: 'x' | 'z' | 'y';
+  moveRange?: number;
+  moveSpeed?: number;
+  movePhase?: number;
+  /** Checkpoint index (1..N) for 'checkpoint' slabs */
+  checkpointIndex?: number;
+  /** Visual material hint */
+  style?: 'stone' | 'wood' | 'sandbar' | 'ruin';
+}
+
+export interface MapDefinition {
+  id: MapId;
+  name: string;
+  description: string;
+  seed: number;
+  lakeWidth: number;
+  courseLength: number; // Distance from Start Shore (z=0) to Finish Shore (z=courseLength)
+  startShoreDepth: number;
+  finishShoreDepth: number;
+  shoreHeight: number;
+  slabs: SlabDefinition[];
+  monsterCount: number;
+}
+
+export interface SlabRuntimeState {
+  id: string;
+  x: number;
+  y: number;
+  z: number;
+  vx: number;
+  vy: number;
+  vz: number;
+  tiltX: number;
+  tiltZ: number;
+  /** For sinking slabs or Last Survivor wave sinking */
+  sinkPhase: 'idle' | 'warning' | 'sunk' | 'rising';
+  sinkTimer: number;
+  permanentlySunk: boolean;
+}
+
+export interface MonsterState {
+  id: string;
+  homeX: number;
+  homeZ: number;
+  x: number;
+  y: number;
+  z: number;
+  yaw: number;
+  patrolRadiusX: number;
+  patrolRadiusZ: number;
+  patrolSpeed: number;
+  patrolPhase: number;
+  mode: 'patrol' | 'surging' | 'chomping' | 'returning';
+  targetPlayerId: string | null;
+  actionTimer: number;
+  jawOpen: number; // 0..1
+}
+
+export interface PlayerState {
+  id: string;
+  name: string;
+  isBot: boolean;
+  botDifficulty?: BotDifficulty;
+  color: string;
+  x: number;
+  y: number;
+  z: number;
+  vx: number;
+  vy: number;
+  vz: number;
+  yaw: number;
+  grounded: boolean;
+  standingSlabId: string | null;
+  status: PlayerStatus;
+  coyoteTimer: number;
+  jumpBufferTimer: number;
+  shoveCooldown: number;
+  shoveAnimTimer: number;
+  stunTimer: number;
+  catchTimer: number;
+  respawnTimer: number;
+  checkpointIndex: number;
+  checkpointX: number;
+  checkpointY: number;
+  checkpointZ: number;
+  finishTime: number | null;
+  maxProgressZ: number;
+  survivalTime: number;
+  deaths: number;
+  shovesLanded: number;
+  lastProcessedInputSeq: number;
+}
+
+export type SimEventType =
+  | 'jump'
+  | 'land'
+  | 'shove'
+  | 'water_catch'
+  | 'chomp'
+  | 'checkpoint'
+  | 'respawn'
+  | 'finish'
+  | 'slab_warn'
+  | 'slab_sink';
+
+export interface SimEvent {
+  type: SimEventType;
+  playerId?: string;
+  targetId?: string;
+  monsterId?: string;
+  slabId?: string;
+  x: number;
+  y: number;
+  z: number;
+}
+
+export interface SimulationState {
+  map: MapDefinition;
+  mode: GameMode;
+  phase: MatchPhase;
+  tick: number;
+  elapsed: number;
+  countdownTimer: number;
+  timeLeft: number;
+  finishingTimer: number;
+  wave: number;
+  waveTimer: number;
+  startShoreSubmerged: boolean;
+  players: PlayerState[];
+  slabs: SlabRuntimeState[];
+  monsters: MonsterState[];
+  events: SimEvent[];
+  winnerId: string | null;
+  coopSuccess: boolean | null;
+  endReason: string | null;
+}
+
+export interface LobbyPlayer {
+  id: string;
+  name: string;
+  color: string;
+  isHost: boolean;
+  ready: boolean;
+}
+
+export interface LobbyState {
+  roomId: string;
+  code: string;
+  isPublic: boolean;
+  mode: GameMode;
+  mapId: MapId;
+  botCount: number;
+  botDifficulty: BotDifficulty;
+  inMatch: boolean;
+  players: LobbyPlayer[];
+}
+
+export interface PlayerRanking {
+  id: string;
+  name: string;
+  color: string;
+  isBot: boolean;
+  rank: number;
+  status: PlayerStatus;
+  finishTime: number | null;
+  progressPct: number;
+  survivalTime: number;
+  deaths: number;
+  shovesLanded: number;
+}
+
+// --- WebSocket Protocol ---
+
+export type ClientMessage =
+  | {
+      type: 'create_room';
+      name: string;
+      color: string;
+      isPublic: boolean;
+      mode: GameMode;
+      mapId: MapId;
+      botCount: number;
+      botDifficulty: BotDifficulty;
+    }
+  | {
+      type: 'join_room';
+      code: string;
+      name: string;
+      color: string;
+    }
+  | {
+      type: 'quick_play';
+      name: string;
+      color: string;
+    }
+  | {
+      type: 'update_lobby';
+      mode: GameMode;
+      mapId: MapId;
+      botCount: number;
+      botDifficulty: BotDifficulty;
+      isPublic: boolean;
+    }
+  | {
+      type: 'start_match';
+    }
+  | {
+      type: 'input';
+      input: PlayerInput;
+    }
+  | {
+      type: 'leave_room';
+    };
+
+export type ServerMessage =
+  | {
+      type: 'room_joined';
+      playerId: string;
+      lobby: LobbyState;
+    }
+  | {
+      type: 'lobby_update';
+      lobby: LobbyState;
+    }
+  | {
+      type: 'match_start';
+      map: MapDefinition;
+      mode: GameMode;
+      players: PlayerState[];
+      monsters: MonsterState[];
+    }
+  | {
+      type: 'snapshot';
+      tick: number;
+      elapsed: number;
+      phase: MatchPhase;
+      countdownTimer: number;
+      timeLeft: number;
+      finishingTimer: number;
+      wave: number;
+      waveTimer: number;
+      startShoreSubmerged: boolean;
+      players: PlayerState[];
+      slabs: SlabRuntimeState[];
+      monsters: MonsterState[];
+      events: SimEvent[];
+    }
+  | {
+      type: 'match_end';
+      winnerId: string | null;
+      coopSuccess: boolean | null;
+      reason: string;
+      rankings: PlayerRanking[];
+    }
+  | {
+      type: 'error';
+      message: string;
+    };
