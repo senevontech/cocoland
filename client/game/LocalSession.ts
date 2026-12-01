@@ -1,3 +1,4 @@
+import { bannerForEvent } from './eventBanners';
 import { BotController } from '@shared/botAI';
 import { getMapDefinition } from '@shared/maps';
 import {
@@ -121,13 +122,8 @@ export class LocalSession {
 
       // Check local banners
       for (const ev of collectedEvents) {
-        if (ev.playerId === this.localId && ev.type === 'water_catch') {
-          this.callbacks.onBanner('LAKE MONSTER CAUGHT YOU!', 'danger', 1700);
-        } else if (ev.playerId === this.localId && ev.type === 'checkpoint') {
-          this.callbacks.onBanner('CHECKPOINT ACTIVATED!', 'success', 1600);
-        } else if (ev.playerId === this.localId && ev.type === 'finish') {
-          this.callbacks.onBanner('SHORE REACHED!', 'success', 2200);
-        }
+        const banner = bannerForEvent(ev, this.localId);
+        if (banner) this.callbacks.onBanner(...banner);
       }
 
       if (this.sim.mode === 'last_survivor' && this.sim.wave > this.lastWaveAnnounced) {

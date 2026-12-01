@@ -5,6 +5,7 @@ export class InputCollector {
   private readonly keys = new Set<string>();
   private jumpQueued = false;
   private shoveQueued = false;
+  private harpoonQueued = false;
   private seq = 0;
   private cleanupFns: Array<() => void> = [];
 
@@ -30,6 +31,9 @@ export class InputCollector {
       if (e.code === 'KeyE' && !e.repeat) {
         this.shoveQueued = true;
       }
+      if ((e.code === 'KeyQ' || e.code === 'KeyF') && !e.repeat) {
+        this.harpoonQueued = true;
+      }
       this.keys.add(e.code);
     };
 
@@ -42,9 +46,12 @@ export class InputCollector {
     };
 
     const onMouseDown = (e: MouseEvent) => {
-      if (e.button === 0 && document.pointerLockElement === canvas) {
-        this.shoveQueued = true;
-      }
+      if (document.pointerLockElement !== canvas) return;
+      if (e.button === 0) this.shoveQueued = true;
+      if (e.button === 2) this.harpoonQueued = true;
+    };
+    const onContextMenu = (e: MouseEvent) => {
+      if (document.pointerLockElement === canvas) e.preventDefault();
     };
 
     const onBlur = () => {
@@ -56,12 +63,14 @@ export class InputCollector {
     window.addEventListener('keyup', onKeyUp);
     window.addEventListener('blur', onBlur);
     canvas.addEventListener('mousedown', onMouseDown);
+    canvas.addEventListener('contextmenu', onContextMenu);
 
     this.cleanupFns = [
       () => window.removeEventListener('keydown', onKeyDown),
       () => window.removeEventListener('keyup', onKeyUp),
       () => window.removeEventListener('blur', onBlur),
       () => canvas.removeEventListener('mousedown', onMouseDown),
+      () => canvas.removeEventListener('contextmenu', onContextMenu),
     ];
 
     return () => {
@@ -90,8 +99,11 @@ export class InputCollector {
 
     const jump = this.jumpQueued || this.keys.has('Space') || touchState.jumpQueued;
     const shove = this.shoveQueued || touchState.shoveQueued;
+    const harpoon = this.harpoonQueued || touchState.harpoonQueued;
     this.jumpQueued = false;
     this.shoveQueued = false;
+    this.harpoonQueued = false;
+    touchState.harpoonQueued = false;
     touchState.jumpQueued = false;
     touchState.shoveQueued = false;
 
@@ -105,6 +117,7 @@ export class InputCollector {
       jump,
       sprint,
       shove,
+      harpoon,
     };
   }
 }

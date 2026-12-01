@@ -1,289 +1,250 @@
+import { Howl, Howler } from 'howler';
+import type { MapTheme } from '@shared/types';
+
+/**
+ * Game audio: recorded CC0 sound effects (see client/public/audio/CREDITS.md)
+ * played through howler.js. Sounds load lazily on first use; each one-shot
+ * picks a random variant with a touch of pitch variation so repeats don't
+ * sound robotic. Ambient beds loop per map theme and crossfade between maps.
+ */
+
+const BASE = '/audio/';
+
+interface SfxDef {
+  files: string[];
+  volume: number;
+  /** +/- random playback-rate spread */
+  pitch?: number;
+}
+
+const SFX = {
+  jump: { files: ['jump-1', 'jump-2', 'jump-3'], volume: 0.35, pitch: 0.08 },
+  land: { files: ['land-1', 'land-2', 'land-3'], volume: 0.45, pitch: 0.1 },
+  splash: { files: ['splash-1', 'splash-2', 'splash-3'], volume: 0.75, pitch: 0.06 },
+  splashSmall: { files: ['splash-small'], volume: 0.45, pitch: 0.12 },
+  growl: { files: ['growl-1', 'growl-2'], volume: 0.7, pitch: 0.08 },
+  roar: { files: ['roar-1', 'roar-2'], volume: 0.75, pitch: 0.06 },
+  snap: { files: ['snap'], volume: 0.7, pitch: 0.1 },
+  hit: { files: ['hit-1', 'hit-2'], volume: 0.55, pitch: 0.08 },
+  checkpoint: { files: ['checkpoint'], volume: 0.5 },
+  victory: { files: ['victory'], volume: 0.6 },
+  thunder: { files: ['thunder'], volume: 0.85, pitch: 0.12 },
+  gust: { files: ['gust'], volume: 0.55 },
+  howl: { files: ['howl'], volume: 0.35, pitch: 0.1 },
+  ventErupt: { files: ['vent-erupt'], volume: 0.6, pitch: 0.15 },
+  bubble: { files: ['bubble-1', 'bubble-2'], volume: 0.5, pitch: 0.15 },
+  switch: { files: ['switch'], volume: 0.5 },
+  uiClick: { files: ['ui-click'], volume: 0.35 },
+  uiSelect: { files: ['ui-select'], volume: 0.4 },
+} satisfies Record<string, SfxDef>;
+
+type SfxName = keyof typeof SFX;
+
+/** Ambient beds per theme: [file, volume] layers */
+const AMBIENCE: Record<MapTheme, Array<[string, number]>> = {
+  tropical: [['amb-water', 0.22]],
+  ruins: [['amb-water', 0.2]],
+  rapids: [['amb-water', 0.32]],
+  storm: [
+    ['amb-storm', 0.45],
+    ['amb-water', 0.18],
+  ],
+  volcanic: [['amb-lava', 0.3]],
+  frozen: [['amb-water', 0.14]],
+  poolrooms: [
+    ['amb-hum', 0.16],
+    ['amb-water', 0.08],
+  ],
+};
+
 class SoundEngineImpl {
-  private ctx: AudioContext | null = null;
-  public muted = false;
+  private readonly howls = new Map<string, Howl>();
+  private ambient: Array<{ howl: Howl; volume: number; file: string }> = [];
+  private ambientTheme: MapTheme | null = null;
+  private _muted = false;
 
-  private ensureContext(): AudioContext | null {
-    if (this.muted) return null;
-    if (!this.ctx && typeof window !== 'undefined') {
-      const Ctor = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      if (Ctor) {
-        this.ctx = new Ctor();
-      }
-    }
-    if (this.ctx && this.ctx.state === 'suspended') {
-      this.ctx.resume().catch(() => {});
-    }
-    return this.ctx;
+  public get muted(): boolean {
+    return this._muted;
   }
 
+  public set muted(value: boolean) {
+    this._muted = value;
+    Howler.mute(value);
+  }
+
+  /** Call from a user gesture: resumes the audio context on mobile / autoplay-blocked browsers. */
   public unlock(): void {
-    this.ensureContext();
+    const ctx = Howler.ctx;
+    if (ctx && ctx.state === 'suspended') ctx.resume().catch(() => {});
   }
+
+  private howl(file: string, loop = false): Howl {
+    let h = this.howls.get(file);
+    if (!h) {
+      h = new Howl({ src: [`${BASE}${file}.ogg`, `${BASE}${file}.mp3`], loop, preload: true, pool: loop ? 1 : 6 });
+      this.howls.set(file, h);
+    }
+    return h;
+  }
+
+  /** Warm the cache so first plays aren't late (call after the first user gesture). */
+  public preload(): void {
+    for (const def of Object.values(SFX) as SfxDef[]) for (const f of def.files) this.howl(f);
+  }
+
+  private play(name: SfxName, gain = 1, rate = 1): void {
+    if (this._muted) return;
+    const def: SfxDef = SFX[name];
+    const file = def.files[Math.floor(Math.random() * def.files.length)];
+    const h = this.howl(file);
+    const id = h.play();
+    h.volume(Math.min(1, def.volume * gain), id);
+    const jitter = def.pitch ? 1 + (Math.random() * 2 - 1) * def.pitch : 1;
+    if (jitter !== 1 || rate !== 1) h.rate(rate * jitter, id);
+  }
+
+  // --- Ambience --------------------------------------------------------------------
+
+  /** Crossfade the looping ambient bed to a theme (null = silence). */
+  public setAmbience(theme: MapTheme | null): void {
+    if (theme === this.ambientTheme) return;
+    this.ambientTheme = theme;
+    const outgoing = this.ambient;
+    this.ambient = [];
+    const keep = new Set(theme ? AMBIENCE[theme].map(([f]) => f) : []);
+    for (const a of outgoing) {
+      if (keep.has(a.file)) continue;
+      const h = a.howl;
+      h.fade(h.volume(), 0, 900);
+      setTimeout(() => {
+        if (!this.ambient.some((x) => x.howl === h)) h.stop();
+      }, 950);
+    }
+    if (!theme) return;
+    for (const [file, volume] of AMBIENCE[theme]) {
+      const howl = this.howl(file, true);
+      if (!howl.playing()) {
+        howl.volume(0);
+        howl.play();
+      }
+      howl.fade(howl.volume(), volume, 1400);
+      this.ambient.push({ howl, volume, file });
+    }
+  }
+
+  /** Temporarily scale one ambient layer (e.g. the Poolrooms hum dying in a blackout). */
+  private duckAmbient(file: string, level: number, ms: number): void {
+    const a = this.ambient.find((x) => x.file === file);
+    if (!a) return;
+    a.howl.fade(a.howl.volume(), a.volume * level, 120);
+    setTimeout(() => {
+      if (this.ambient.includes(a)) a.howl.fade(a.howl.volume(), a.volume, 600);
+    }, ms);
+  }
+
+  // --- Game events (same API the game already calls) ---------------------------------
 
   public playJump(): void {
-    const ctx = this.ensureContext();
-    if (!ctx) return;
-    const now = ctx.currentTime;
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = 'sine';
-    osc.frequency.setValueAtTime(190, now);
-    osc.frequency.exponentialRampToValueAtTime(420, now + 0.14);
-    gain.gain.setValueAtTime(0.11, now);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.16);
-    osc.connect(gain).connect(ctx.destination);
-    osc.start(now);
-    osc.stop(now + 0.17);
-  }
-
-  /** Low bubbling growl when a monster starts stalking you. */
-  public playGrowl(): void {
-    const ctx = this.ensureContext();
-    if (!ctx) return;
-    const now = ctx.currentTime;
-    const osc = ctx.createOscillator();
-    const lfo = ctx.createOscillator();
-    const lfoGain = ctx.createGain();
-    const gain = ctx.createGain();
-    const filter = ctx.createBiquadFilter();
-    osc.type = 'sawtooth';
-    osc.frequency.setValueAtTime(62, now);
-    osc.frequency.linearRampToValueAtTime(48, now + 0.9);
-    lfo.frequency.setValueAtTime(11, now);
-    lfoGain.gain.setValueAtTime(14, now);
-    lfo.connect(lfoGain).connect(osc.frequency);
-    filter.type = 'lowpass';
-    filter.frequency.setValueAtTime(420, now);
-    gain.gain.setValueAtTime(0.0001, now);
-    gain.gain.exponentialRampToValueAtTime(0.16, now + 0.18);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.95);
-    osc.connect(filter).connect(gain).connect(ctx.destination);
-    osc.start(now);
-    lfo.start(now);
-    osc.stop(now + 1.0);
-    lfo.stop(now + 1.0);
-  }
-
-  /** Heavy breach thump + water burst when a monster strikes. */
-  public playStrike(): void {
-    const ctx = this.ensureContext();
-    if (!ctx) return;
-    const now = ctx.currentTime;
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = 'sine';
-    osc.frequency.setValueAtTime(140, now);
-    osc.frequency.exponentialRampToValueAtTime(38, now + 0.3);
-    gain.gain.setValueAtTime(0.32, now);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.35);
-    osc.connect(gain).connect(ctx.destination);
-    osc.start(now);
-    osc.stop(now + 0.36);
-
-    const len = Math.floor(ctx.sampleRate * 0.4);
-    const buf = ctx.createBuffer(1, len, ctx.sampleRate);
-    const data = buf.getChannelData(0);
-    for (let i = 0; i < len; i++) data[i] = (Math.random() * 2 - 1) * (1 - i / len);
-    const src = ctx.createBufferSource();
-    src.buffer = buf;
-    const bp = ctx.createBiquadFilter();
-    bp.type = 'bandpass';
-    bp.frequency.setValueAtTime(900, now);
-    bp.Q.setValueAtTime(0.7, now);
-    const ng = ctx.createGain();
-    ng.gain.setValueAtTime(0.22, now);
-    ng.gain.exponentialRampToValueAtTime(0.001, now + 0.4);
-    src.connect(bp).connect(ng).connect(ctx.destination);
-    src.start(now);
+    this.play('jump');
   }
 
   public playLand(): void {
-    const ctx = this.ensureContext();
-    if (!ctx) return;
-    const now = ctx.currentTime;
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = 'triangle';
-    osc.frequency.setValueAtTime(125, now);
-    osc.frequency.exponentialRampToValueAtTime(52, now + 0.09);
-    gain.gain.setValueAtTime(0.14, now);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.1);
-    osc.connect(gain).connect(ctx.destination);
-    osc.start(now);
-    osc.stop(now + 0.11);
+    this.play('land');
   }
 
   public playSplash(): void {
-    const ctx = this.ensureContext();
-    if (!ctx) return;
-    const now = ctx.currentTime;
-
-    // White noise burst through bandpass filter
-    const bufferSize = Math.floor(ctx.sampleRate * 0.35);
-    const buffer = ctx.createBuffer(1, bufferSize, ctx.sampleRate);
-    const data = buffer.getChannelData(0);
-    for (let i = 0; i < bufferSize; i++) {
-      data[i] = (Math.random() * 2 - 1) * Math.exp(-i / (ctx.sampleRate * 0.14));
-    }
-    const noise = ctx.createBufferSource();
-    noise.buffer = buffer;
-
-    const filter = ctx.createBiquadFilter();
-    filter.type = 'bandpass';
-    filter.frequency.setValueAtTime(900, now);
-    filter.frequency.exponentialRampToValueAtTime(280, now + 0.32);
-
-    const gain = ctx.createGain();
-    gain.gain.setValueAtTime(0.28, now);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.35);
-
-    noise.connect(filter).connect(gain).connect(ctx.destination);
-    noise.start(now);
+    this.play('splash');
   }
 
+  /** Monster seizes someone who fell in */
   public playMonsterChomp(): void {
-    const ctx = this.ensureContext();
-    if (!ctx) return;
-    const now = ctx.currentTime;
+    this.play('roar');
+    this.play('splashSmall', 0.8);
+  }
 
-    // Low growl + sharp snap
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = 'sawtooth';
-    osc.frequency.setValueAtTime(110, now);
-    osc.frequency.exponentialRampToValueAtTime(42, now + 0.28);
-    gain.gain.setValueAtTime(0.24, now);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.3);
-    osc.connect(gain).connect(ctx.destination);
-    osc.start(now);
-    osc.stop(now + 0.31);
+  /** A monster starts stalking you */
+  public playGrowl(): void {
+    this.play('growl');
+  }
 
-    const snap = ctx.createOscillator();
-    const snapGain = ctx.createGain();
-    snap.type = 'square';
-    snap.frequency.setValueAtTime(340, now + 0.04);
-    snap.frequency.exponentialRampToValueAtTime(80, now + 0.11);
-    snapGain.gain.setValueAtTime(0.18, now + 0.04);
-    snapGain.gain.exponentialRampToValueAtTime(0.001, now + 0.12);
-    snap.connect(snapGain).connect(ctx.destination);
-    snap.start(now + 0.04);
-    snap.stop(now + 0.13);
+  /** Monster breaches through the surface */
+  public playStrike(): void {
+    this.play('splash', 1.1);
+    this.play('snap');
+  }
+
+  /** The Deep One surfaces: slow bubbling and a groan pitched far down */
+  public playSerpentRise(gain = 1): void {
+    this.play('bubble', gain, 0.55);
+    this.play('roar', 0.8 * gain, 0.42);
+  }
+
+  /** Provoked: a roar like a building coming down, and the water exploding */
+  public playSerpentStrike(): void {
+    this.play('roar', 1, 0.55);
+    this.play('splash', 1.2, 0.6);
+    this.play('growl', 0.9, 0.5);
+  }
+
+  public playSerpentKill(): void {
+    this.play('snap', 1, 0.6);
+    this.play('roar', 0.7, 0.38);
+  }
+
+  public playHarpoon(): void {
+    this.play('hit', 0.8, 1.7);
+    this.play('splashSmall', 0.7, 1.3);
+  }
+
+  /** A lake monster bites and spits you out */
+  public playBite(): void {
+    this.play('snap', 0.9);
+    this.play('splashSmall', 0.9);
   }
 
   public playShove(): void {
-    const ctx = this.ensureContext();
-    if (!ctx) return;
-    const now = ctx.currentTime;
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = 'sine';
-    osc.frequency.setValueAtTime(160, now);
-    osc.frequency.exponentialRampToValueAtTime(60, now + 0.12);
-    gain.gain.setValueAtTime(0.2, now);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.13);
-    osc.connect(gain).connect(ctx.destination);
-    osc.start(now);
-    osc.stop(now + 0.14);
+    this.play('hit');
   }
 
   public playCheckpoint(): void {
-    const ctx = this.ensureContext();
-    if (!ctx) return;
-    const now = ctx.currentTime;
-    [523.25, 659.25, 783.99].forEach((freq, i) => {
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.type = 'triangle';
-      osc.frequency.setValueAtTime(freq, now + i * 0.07);
-      gain.gain.setValueAtTime(0.12, now + i * 0.07);
-      gain.gain.exponentialRampToValueAtTime(0.001, now + i * 0.07 + 0.25);
-      osc.connect(gain).connect(ctx.destination);
-      osc.start(now + i * 0.07);
-      osc.stop(now + i * 0.07 + 0.26);
-    });
+    this.play('checkpoint');
   }
 
   public playVictory(): void {
-    const ctx = this.ensureContext();
-    if (!ctx) return;
-    const now = ctx.currentTime;
-    [523.25, 659.25, 783.99, 1046.5].forEach((freq, i) => {
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.type = 'triangle';
-      osc.frequency.setValueAtTime(freq, now + i * 0.11);
-      gain.gain.setValueAtTime(0.16, now + i * 0.11);
-      gain.gain.exponentialRampToValueAtTime(0.001, now + i * 0.11 + 0.42);
-      osc.connect(gain).connect(ctx.destination);
-      osc.start(now + i * 0.11);
-      osc.stop(now + i * 0.11 + 0.44);
-    });
+    this.play('victory');
   }
 
-  /** Filtered noise burst helper. */
-  private noiseBurst(duration: number, type: BiquadFilterType, freqFrom: number, freqTo: number, peak: number, attack = 0.01): void {
-    const ctx = this.ensureContext();
-    if (!ctx) return;
-    const now = ctx.currentTime;
-    const len = Math.floor(ctx.sampleRate * duration);
-    const buf = ctx.createBuffer(1, len, ctx.sampleRate);
-    const data = buf.getChannelData(0);
-    let brown = 0;
-    for (let i = 0; i < len; i++) {
-      brown = (brown + (Math.random() * 2 - 1) * 0.08) * 0.985;
-      data[i] = brown * 6;
-    }
-    const src = ctx.createBufferSource();
-    src.buffer = buf;
-    const filter = ctx.createBiquadFilter();
-    filter.type = type;
-    filter.frequency.setValueAtTime(freqFrom, now);
-    filter.frequency.exponentialRampToValueAtTime(freqTo, now + duration);
-    const gain = ctx.createGain();
-    gain.gain.setValueAtTime(0.0001, now);
-    gain.gain.exponentialRampToValueAtTime(peak, now + attack);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + duration);
-    src.connect(filter).connect(gain).connect(ctx.destination);
-    src.start(now);
-  }
-
-  /** Rolling thunder after a lightning flash. */
   public playThunder(): void {
-    this.noiseBurst(2.6, 'lowpass', 520, 60, 0.55, 0.06);
+    this.play('thunder');
   }
 
-  /** Rising wind howl when a storm gust is coming / blowing. */
+  /** Storm gust telegraph: rising wind + a distant howl */
   public playGust(): void {
-    this.noiseBurst(2.2, 'bandpass', 300, 900, 0.22, 0.6);
+    this.play('gust');
+    this.play('howl', 0.8);
   }
 
-  /** Deep magma rumble + hiss as a vent erupts. */
   public playVent(): void {
-    this.noiseBurst(0.9, 'lowpass', 900, 120, 0.4, 0.02);
-    this.noiseBurst(0.6, 'highpass', 2500, 1200, 0.12, 0.05);
+    this.play('ventErupt');
+    this.play('splashSmall', 0.6);
   }
 
-  /** Bubbling warning from a vent about to blow. */
   public playVentWarn(): void {
-    this.noiseBurst(0.7, 'bandpass', 180, 420, 0.12, 0.2);
+    this.play('bubble');
   }
 
-  /** Fluorescent ballast clunk + hum dropout (Poolrooms blackout). */
+  /** Poolrooms blackout: ballast switch clunk and the hum dies for a moment */
   public playPowerDown(): void {
-    const ctx = this.ensureContext();
-    if (!ctx) return;
-    const now = ctx.currentTime;
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = 'square';
-    osc.frequency.setValueAtTime(120, now);
-    osc.frequency.exponentialRampToValueAtTime(30, now + 0.7);
-    gain.gain.setValueAtTime(0.05, now);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.75);
-    osc.connect(gain).connect(ctx.destination);
-    osc.start(now);
-    osc.stop(now + 0.8);
-    this.noiseBurst(0.15, 'highpass', 3000, 2000, 0.15);
+    this.play('switch');
+    this.duckAmbient('amb-hum', 0.05, 2200);
+  }
+
+  public playUiClick(): void {
+    this.play('uiClick');
+  }
+
+  public playUiSelect(): void {
+    this.play('uiSelect');
   }
 }
 

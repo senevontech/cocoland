@@ -4,6 +4,9 @@ import { getMapDefinition } from '../shared/maps.js';
 import {
   createInitialSimulation,
   FIXED_DT,
+  getSerpent,
+  MONSTER_DAMAGE,
+  PLAYER_MAX_HEALTH,
   stepSimulation,
 } from '../shared/simulation.js';
 import type { PlayerInput } from '../shared/types.js';
@@ -22,7 +25,24 @@ function emptyInput(seq = 1, overrides: Partial<PlayerInput> = {}): PlayerInput 
 }
 
 describe('CocoLand Physics & Rules Simulation', () => {
-  it('immediately summons a monster and catches the player when touching water', () => {
+  /** Puts p1 just above open water at (x, z), falling. */
+  function dropInWater(p: { grounded: boolean; standingSlabId: string | null; x: number; y: number; z: number; vy: number }, x: number, z: number): void {
+    p.grounded = false;
+    p.standingSlabId = null;
+    p.x = x;
+    p.z = z;
+    p.y = 0.02;
+    p.vy = -2;
+  }
+
+  function parkSerpentFarAway(sim: ReturnType<typeof createInitialSimulation>): void {
+    const s = getSerpent(sim)!;
+    s.x = 500;
+    s.z = 500;
+    s.strikeCooldown = 999;
+  }
+
+  it('a lake monster bites a player in the water, wounds them and spits them back out', () => {
     const map = getMapDefinition('emerald_lagoon');
     const sim = createInitialSimulation(
       map,
@@ -33,37 +53,126 @@ describe('CocoLand Physics & Rules Simulation', () => {
       ],
       true
     );
-
+    parkSerpentFarAway(sim);
     const p1 = sim.players[0];
-    expect(p1.grounded).toBe(true);
+    expect(p1.health).toBe(PLAYER_MAX_HEALTH);
+
+    dropInWater(p1, 0, 4.2);
+    stepSimulation(sim, new Map(), FIXED_DT);
+    expect(sim.events.some((e) => e.type === 'monster_bite' && e.playerId === 'p1')).toBe(true);
     expect(p1.status).toBe('alive');
+    expect(p1.health).toBe(PLAYER_MAX_HEALTH - MONSTER_DAMAGE);
+    expect(p1.y).toBeGreaterThan(0.5); // back on solid footing
+  });
 
-    // Walk straight forward off Start Shore (z=2.2) into the open water gap without jumping
-    let caughtTick = -1;
-    let monsterSurged = false;
-
-    for (let i = 1; i <= 180; i++) {
-      const inputs = new Map<string, PlayerInput>();
-      inputs.set('p1', emptyInput(i, { moveZ: 1, sprint: true }));
-      inputs.set('p2', emptyInput(i));
-      stepSimulation(sim, inputs, FIXED_DT);
-
-      if (sim.events.some((e) => e.type === 'water_catch' && e.playerId === 'p1')) {
-        caughtTick = i;
-        monsterSurged = sim.monsters.some((m) => m.mode === 'surging' && m.targetPlayerId === 'p1');
-        break;
-      }
-    }
-
-    expect(caughtTick).toBeGreaterThan(0);
-    expect(p1.status).toBe('catching');
-    expect(monsterSurged).toBe(true);
-
-    // Finish catch animation -> eliminated in race_survival
-    for (let i = 0; i < 45; i++) {
+  it('three wounds and the lake monster takes you', () => {
+    const map = getMapDefinition('emerald_lagoon');
+    const sim = createInitialSimulation(
+      map,
+      'race_survival',
+      [{ id: 'p1', name: 'Alice', color: '#38bdf8', isBot: false }],
+      true
+    );
+    parkSerpentFarAway(sim);
+    const p1 = sim.players[0];
+    let caught = false;
+    for (let bite = 0; bite < 3; bite++) {
+      p1.hurtGrace = 0;
+      dropInWater(p1, 0, 4.2);
       stepSimulation(sim, new Map(), FIXED_DT);
+      caught = sim.events.some((e) => e.type === 'water_catch' && e.playerId === 'p1');
     }
+    expect(caught).toBe(true);
+    expect(p1.status).toBe('catching');
+    expect(sim.monsters.some((m) => m.kind !== 'serpent' && m.mode === 'surging' && m.targetPlayerId === 'p1')).toBe(true);
+    for (let i = 0; i < 45; i++) stepSimulation(sim, new Map(), FIXED_DT);
     expect(p1.status).toBe('eliminated');
+  });
+
+  it('health regenerates slowly after a while out of danger', () => {
+    const map = getMapDefinition('emerald_lagoon');
+    const sim = createInitialSimulation(map, 'race_survival', [{ id: 'p1', name: 'Alice', color: '#38bdf8', isBot: false }], true);
+    parkSerpentFarAway(sim);
+    const p1 = sim.players[0];
+    dropInWater(p1, 0, 4.2);
+    stepSimulation(sim, new Map(), FIXED_DT);
+    const wounded = p1.health;
+    for (let i = 0; i < 60 * 3; i++) stepSimulation(sim, new Map(), FIXED_DT);
+    expect(p1.health).toBe(wounded); // still within the regen delay
+    for (let i = 0; i < 60 * 4; i++) stepSimulation(sim, new Map(), FIXED_DT);
+    expect(p1.health).toBeGreaterThan(wounded);
+  });
+
+  it('the serpent instantly takes anyone who touches the water near it', () => {
+    const map = getMapDefinition('emerald_lagoon');
+    const sim = createInitialSimulation(map, 'race_survival', [{ id: 'p1', name: 'Alice', color: '#38bdf8', isBot: false }], true);
+    const p1 = sim.players[0];
+    const s = getSerpent(sim)!;
+    s.x = 2;
+    s.z = 8;
+    dropInWater(p1, 0, 4.2);
+    stepSimulation(sim, new Map(), FIXED_DT);
+    expect(sim.events.some((e) => e.type === 'serpent_strike' && e.playerId === 'p1')).toBe(true);
+    expect(p1.status).toBe('catching');
+    expect(p1.health).toBe(0);
+    for (let i = 0; i < 60 * 2.2; i++) stepSimulation(sim, new Map(), FIXED_DT);
+    expect(p1.status).toBe('eliminated');
+  });
+
+  it('a harpoon stuns a lake monster, but provokes the serpent if it is close', () => {
+    const map = getMapDefinition('emerald_lagoon');
+    const sim = createInitialSimulation(
+      map,
+      'race_survival',
+      [
+        { id: 'p1', name: 'Alice', color: '#38bdf8', isBot: false },
+        { id: 'p2', name: 'Bob', color: '#ef4444', isBot: false },
+      ],
+      true
+    );
+    parkSerpentFarAway(sim);
+    const p1 = sim.players[0];
+    const angler = sim.monsters.find((m) => m.kind !== 'serpent')!;
+    angler.x = p1.x;
+    angler.z = p1.z + 6;
+    angler.homeX = angler.x;
+    angler.homeZ = angler.z;
+    angler.patrolRadiusX = 0;
+    angler.patrolRadiusZ = 0;
+
+    const inputs = new Map<string, PlayerInput>();
+    inputs.set('p1', emptyInput(1, { harpoon: true, yaw: 0 }));
+    stepSimulation(sim, inputs, FIXED_DT);
+    expect(angler.mode).toBe('stunned');
+    expect(p1.status).toBe('alive');
+    expect(p1.harpoonCooldown).toBeGreaterThan(0);
+
+    // Second player throws with the serpent lurking right below
+    const p2 = sim.players[1];
+    const s = getSerpent(sim)!;
+    s.x = p2.x + 3;
+    s.z = p2.z + 10;
+    const inputs2 = new Map<string, PlayerInput>();
+    inputs2.set('p2', emptyInput(2, { harpoon: true, yaw: 0 }));
+    stepSimulation(sim, inputs2, FIXED_DT);
+    expect(sim.events.some((e) => e.type === 'serpent_strike' && e.playerId === 'p2')).toBe(true);
+    expect(p2.status).toBe('catching');
+  });
+
+  it('the serpent surfaces on its own, watches, and sinks back without hurting anyone', () => {
+    const map = getMapDefinition('emerald_lagoon');
+    const sim = createInitialSimulation(map, 'race_survival', [{ id: 'p1', name: 'Alice', color: '#38bdf8', isBot: false }], true);
+    const p1 = sim.players[0];
+    const s = getSerpent(sim)!;
+    const seen = new Set<string>();
+    for (let i = 0; i < 60 * 30; i++) {
+      stepSimulation(sim, new Map(), FIXED_DT);
+      seen.add(s.mode);
+    }
+    expect(seen.has('rising')).toBe(true);
+    expect(seen.has('watching')).toBe(true);
+    expect(seen.has('sinking')).toBe(true);
+    expect(p1.status).toBe('alive');
   });
 
   it('respawns caught players at start or checkpoint in respawn_rush mode', () => {
@@ -76,13 +185,9 @@ describe('CocoLand Physics & Rules Simulation', () => {
     );
 
     const p1 = sim.players[0];
-    // Place player over water falling
-    p1.grounded = false;
-    p1.standingSlabId = null;
-    p1.x = 0;
-    p1.z = 4.2;
-    p1.y = 0.02;
-    p1.vy = -2;
+    parkSerpentFarAway(sim);
+    p1.health = 10;
+    dropInWater(p1, 0, 4.2);
 
     stepSimulation(sim, new Map(), FIXED_DT);
     expect(p1.status).toBe('catching');
@@ -93,6 +198,7 @@ describe('CocoLand Physics & Rules Simulation', () => {
     }
     expect(p1.status).toBe('alive');
     expect(p1.deaths).toBe(1);
+    expect(p1.health).toBe(PLAYER_MAX_HEALTH);
     expect(p1.z).toBeCloseTo(0, 1);
   });
 

@@ -18,6 +18,7 @@ export const touchState = {
   jumpQueued: false,
   jumpHeld: false,
   shoveQueued: false,
+  harpoonQueued: false,
   scoreboard: false,
 };
 
@@ -49,6 +50,7 @@ export class TouchControls {
   private readonly stickKnob: HTMLDivElement;
   private readonly sprintBtn: HTMLButtonElement;
   private readonly shoveBtn: HTMLButtonElement;
+  private readonly harpoonBtn: HTMLButtonElement;
   private readonly spectateBtn: HTMLButtonElement;
   private readonly actionButtons: HTMLDivElement;
 
@@ -71,6 +73,7 @@ export class TouchControls {
       <div class="touch-zone touch-zone-right" data-zone="look"></div>
       <div class="stick-base"><div class="stick-knob"></div></div>
       <div class="touch-buttons">
+        <button class="tbtn tbtn-shove tbtn-harpoon" data-btn="harpoon">${ICON('<path d="M4 20L18 6M13 5h6v6M9 15l-3-1M9 15l1 3"/>')}<span>HARPOON</span></button>
         <button class="tbtn tbtn-shove" data-btn="shove">${ICON('<path d="M4 12h12M12 6l6 6-6 6"/>')}<span>SHOVE</span></button>
         <button class="tbtn tbtn-sprint" data-btn="sprint">${ICON('<path d="M6 6l6 6-6 6M13 6l6 6-6 6"/>')}<span>RUN</span></button>
         <button class="tbtn tbtn-jump" data-btn="jump">${ICON('<path d="M5 15l7-7 7 7"/>')}<span>JUMP</span></button>
@@ -87,6 +90,7 @@ export class TouchControls {
     this.stickKnob = this.root.querySelector('.stick-knob') as HTMLDivElement;
     this.sprintBtn = this.root.querySelector('[data-btn="sprint"]') as HTMLButtonElement;
     this.shoveBtn = this.root.querySelector('[data-btn="shove"]') as HTMLButtonElement;
+    this.harpoonBtn = this.root.querySelector('[data-btn="harpoon"]') as HTMLButtonElement;
     this.spectateBtn = this.root.querySelector('[data-btn="spectate"]') as HTMLButtonElement;
     this.actionButtons = this.root.querySelector('.touch-buttons') as HTMLDivElement;
 
@@ -122,11 +126,12 @@ export class TouchControls {
     touchState.scoreboard = false;
     touchState.jumpQueued = false;
     touchState.shoveQueued = false;
+    touchState.harpoonQueued = false;
     this.root.querySelectorAll('.pressed').forEach((el) => el.classList.remove('pressed'));
   }
 
   /** Per-frame HUD refresh for cooldown fill / contextual buttons. */
-  public updateStatus(shoveCooldownFrac: number, shoveEnabled: boolean, spectating: boolean): void {
+  public updateStatus(shoveCooldownFrac: number, shoveEnabled: boolean, spectating: boolean, harpoonCooldownFrac = 0): void {
     if (!this.visible) return;
     this.actionButtons.style.display = spectating ? 'none' : '';
     this.shoveBtn.style.display = shoveEnabled ? '' : 'none';
@@ -134,6 +139,10 @@ export class TouchControls {
     this.shoveBtn.style.setProperty('--cd', cd.toFixed(3));
     this.shoveBtn.classList.toggle('cooling', cd > 0.001);
     this.shoveBtn.classList.toggle('ready', cd <= 0.001);
+    const hcd = Math.max(0, Math.min(1, harpoonCooldownFrac));
+    this.harpoonBtn.style.setProperty('--cd', hcd.toFixed(3));
+    this.harpoonBtn.classList.toggle('cooling', hcd > 0.001);
+    this.harpoonBtn.classList.toggle('ready', hcd <= 0.001);
     this.spectateBtn.style.display = spectating ? '' : 'none';
   }
 
@@ -206,6 +215,12 @@ export class TouchControls {
           if (down) {
             touchState.shoveQueued = true;
             vibrate(12);
+          }
+          break;
+        case 'harpoon':
+          if (down) {
+            touchState.harpoonQueued = true;
+            vibrate(14);
           }
           break;
         case 'sprint':

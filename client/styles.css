@@ -1251,6 +1251,18 @@ body {
 .tbtn-shove.ready::before { background: var(--warn); }
 .tbtn-shove.cooling { color: var(--text-3); }
 
+.tbtn-harpoon {
+  right: 102px;
+  bottom: 94px;
+  width: 62px;
+  height: 62px;
+  font-size: 0.48rem;
+  letter-spacing: 0.06em;
+}
+.tbtn-harpoon svg { width: 18px; height: 18px; }
+.tbtn-harpoon::before { background: conic-gradient(#e7c27a calc((1 - var(--cd)) * 360deg), transparent 0); }
+.tbtn-harpoon.ready::before { background: #e7c27a; }
+
 .tbtn-sprint {
   right: 20px;
   bottom: 114px;
@@ -1559,3 +1571,73 @@ body {
   backdrop-filter: var(--blur);
   -webkit-backdrop-filter: var(--blur);
 }
+
+/* --------------------------------------------------------------------------
+   Health + the Deep One
+   -------------------------------------------------------------------------- */
+.hud-left {
+  justify-self: start;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+}
+.hud-health {
+  width: 170px;
+  padding: 7px 12px 9px;
+  display: grid;
+  gap: 6px;
+}
+.hud-health .row {
+  display: flex;
+  justify-content: space-between;
+  font-family: var(--mono);
+  font-size: 0.6rem;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--text-3);
+}
+.hud-health .row b { color: var(--text); font-weight: 600; }
+.health-bar {
+  height: 6px;
+  background: var(--line-2);
+  overflow: hidden;
+  border-radius: 1px;
+}
+.health-bar > div {
+  height: 100%;
+  background: var(--accent);
+  transform-origin: left;
+  transition: transform 0.18s ease-out, background 0.2s;
+}
+.health-bar.mid > div { background: var(--warn); }
+.health-bar.low > div { background: var(--danger); animation: health-throb 0.7s ease-in-out infinite; }
+.hud-health.hurt { animation: health-hurt 0.45s ease-out; }
+@keyframes health-throb { 50% { opacity: 0.45; } }
+@keyframes health-hurt {
+  0% { box-shadow: 0 0 0 2px var(--danger), 0 0 30px rgba(255, 40, 55, 0.6); }
+  100% { box-shadow: none; }
+}
+.deep-one {
+  display: none;
+  font-family: var(--mono);
+  font-size: 0.6rem;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: #d9d3bf;
+}
+.deep-one.near { display: block; animation: deep-one-pulse 1.6s ease-in-out infinite; }
+.deep-one.up { display: block; color: #ff6a55; animation: deep-one-pulse 0.5s ease-in-out infinite; }
+@keyframes deep-one-pulse { 50% { opacity: 0.35; } }
+.harpoon-meter .meter > div { background: #e7c27a; }
+.danger-text.deep:not(:empty) {
+  background: #0c0a09;
+  color: #e9e2cf;
+  border: 1px solid rgba(233, 226, 207, 0.35);
+  box-shadow: 0 8px 40px rgba(0, 0, 0, 0.7);
+}
+.danger-vignette.deep {
+  background: radial-gradient(ellipse at center, rgba(0, 0, 0, 0) 45%, rgba(0, 0, 0, 0.85) 100%);
+  box-shadow: none;
+}
+.touch-hud .hud-health { width: 130px; padding: 5px 9px 7px; }

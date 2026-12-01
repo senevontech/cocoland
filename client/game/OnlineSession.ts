@@ -1,3 +1,4 @@
+import { bannerForEvent } from './eventBanners';
 import type {
   BotDifficulty,
   ClientMessage,
@@ -193,13 +194,8 @@ export class OnlineSession {
         if (msg.events.length > 0) {
           this.pendingEvents.push(...msg.events);
           for (const ev of msg.events) {
-            if (ev.playerId === this.localPlayerId && ev.type === 'water_catch') {
-              this.callbacks.onBanner('LAKE MONSTER CAUGHT YOU!', 'danger', 1700);
-            } else if (ev.playerId === this.localPlayerId && ev.type === 'checkpoint') {
-              this.callbacks.onBanner('CHECKPOINT ACTIVATED!', 'success', 1600);
-            } else if (ev.playerId === this.localPlayerId && ev.type === 'finish') {
-              this.callbacks.onBanner('SHORE REACHED!', 'success', 2200);
-            }
+            const banner = bannerForEvent(ev, this.localPlayerId);
+            if (banner) this.callbacks.onBanner(...banner);
           }
         }
         if (this.activeMode === 'last_survivor' && msg.wave > this.lastWaveAnnounced) {
@@ -233,7 +229,7 @@ export class OnlineSession {
       // Send input to authoritative server at ~30Hz (or immediately on jump/shove)
       this.inputSendAccum += dt;
       const sampled = this.inputs.sample(this.engine.cameraController.yaw);
-      if (sampled.jump || sampled.shove || this.inputSendAccum >= 1 / 30) {
+      if (sampled.jump || sampled.shove || sampled.harpoon || this.inputSendAccum >= 1 / 30) {
         this.inputSendAccum = 0;
         this.send({ type: 'input', input: sampled });
       }

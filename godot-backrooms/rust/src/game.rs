@@ -7,7 +7,7 @@ use godot::classes::file_access::ModeFlags;
 use godot::classes::geometry_instance_3d::ShadowCastingSetting;
 use godot::classes::input::MouseMode;
 use godot::classes::{
-    BoxMesh, Camera3D, CanvasLayer, CapsuleMesh, ColorRect, DirectionalLight3D, Environment, FileAccess, INode3D, Input,
+    AnimationPlayer, BoxMesh, Camera3D, CanvasLayer, CapsuleMesh, ColorRect, DirectionalLight3D, Environment, FileAccess, INode3D, Input,
     InputEvent, InputEventKey, InputEventMouseButton, InputEventMouseMotion, Label, Label3D, MeshInstance3D, Node3D,
     OmniLight3D, PlaneMesh, Shader, ShaderMaterial, SphereMesh, StandardMaterial3D, TorusMesh, WorldEnvironment,
 };
@@ -45,6 +45,45 @@ struct MonsterView {
     node: Gd<Node3D>,
     marker: Gd<MeshInstance3D>,
     marker_mat: Gd<StandardMaterial3D>,
+    /** Animation player inside the instanced anglerfish (if the model loaded) */
+    anim: Option<Gd<AnimationPlayer>>,
+    /** Animation names by role, resolved from the imported clip list */
+    clips: MonsterClips,
+    current: &'static str,
+    lure_mat: Option<Gd<StandardMaterial3D>>,
+}
+
+#[derive(Default, Clone)]
+struct MonsterClips {
+    normal: String,
+    fast: String,
+    impulse: String,
+    attack: String,
+}
+
+const MONSTER_MODEL: &str = "res://models/anglerfish.glb";
+/** The anglerfish GLB is ~5 units nose to tail */
+const MONSTER_MODEL_LENGTH: f64 = 5.0;
+
+fn collect_meshes(node: &Gd<Node>, out: &mut Vec<Gd<MeshInstance3D>>) {
+    for child in node.get_children().iter_shared() {
+        if let Ok(mi) = child.clone().try_cast::<MeshInstance3D>() {
+            out.push(mi);
+        }
+        collect_meshes(&child, out);
+    }
+}
+
+fn find_anim_player(node: &Gd<Node>) -> Option<Gd<AnimationPlayer>> {
+    for child in node.get_children().iter_shared() {
+        if let Ok(ap) = child.clone().try_cast::<AnimationPlayer>() {
+            return Some(ap);
+        }
+        if let Some(ap) = find_anim_player(&child) {
+            return Some(ap);
+        }
+    }
+    None
 }
 
 struct Hud {
@@ -524,14 +563,128 @@ impl PoolroomsGame {
         }
     }
 
+    /// Creepy re-materials for the anglerfish surfaces (keyed by GLB material name).
+    fn monster_material(name: &str) -> Option<Gd<StandardMaterial3D>> {
+        let mut m = StandardMaterial3D::new_gd();
+        match name {
+            "Anglerfish_Main" => {
+                m.set_albedo(rgb("#0b0605"));
+                m.set_roughness(0.6);
+                m.set_feature(Feature::EMISSION, true);
+                m.set_emission(rgb("#2a0503"));
+                m.set_emission_energy_multiplier(0.25);
+            }
+            "Anglerfish_Light" => {
+                m.set_albedo(rgb("#2a1410"));
+                m.set_roughness(0.5);
+            }
+            "Anglerfish_Fins" => {
+                m.set_albedo(Color::from_rgba(0.29, 0.23, 0.19, 0.88));
+                m.set_transparency(Transparency::ALPHA);
+                m.set_cull_mode(godot::classes::base_material_3d::CullMode::DISABLED);
+                m.set_roughness(0.55);
+            }
+            "Anglerfish_Teeth" => {
+                m.set_albedo(rgb("#e9e0c9"));
+                m.set_roughness(0.32);
+                m.set_feature(Feature::EMISSION, true);
+                m.set_emission(rgb("#3d362a"));
+                m.set_emission_energy_multiplier(0.6);
+            }
+            "Eyes" => {
+                m.set_albedo(rgb("#020202"));
+                m.set_roughness(0.04);
+                m.set_metallic(0.6);
+            }
+            "Light" => {
+                m.set_albedo(rgb("#2fd8ff"));
+                m.set_feature(Feature::EMISSION, true);
+                m.set_emission(rgb("#18c8ff"));
+                m.set_emission_energy_multiplier(6.0);
+            }
+            _ => return None,
+        }
+        Some(m)
+    }
+
     fn build_monsters(&mut self) {
+        let model = godot::tools::try_load::<godot::classes::PackedScene>(MONSTER_MODEL).ok();
+        if model.is_none() {
+            godot_warn!("{MONSTER_MODEL} missing; using fallback monsters");
+        }
         let body_mat = Self::material("#0b1a1c", 0.35);
         let mut eye = Self::material("#e8fff8", 0.2);
         eye.set_feature(Feature::EMISSION, true);
         eye.set_emission(rgb("#bfffee"));
         eye.set_emission_energy_multiplier(4.0);
-        for _ in 0..self.sim.monsters.len() {
+        for i in 0..self.sim.monsters.len() {
             let mut node = Node3D::new_alloc();
+            let mut anim = None;
+            let mut clips = MonsterClips::default();
+            let mut lure_mat = None;
+
+            if let Some(instance) = model.as_ref().and_then(|scene| scene.instantiate()) {
+                let mut fish = instance.cast::<Node3D>();
+                // Size spread: some merely big, some horrifying
+                let length = 2.6 + ((i as f64 * 0.618_034).fract()) * 1.6;
+                fish.set_scale(Vector3::splat((length / MONSTER_MODEL_LENGTH) as f32));
+                node.add_child(&fish);
+
+                let mut meshes = Vec::new();
+                collect_meshes(&fish.clone().upcast(), &mut meshes);
+                for mut mi in meshes {
+                    mi.set_visibility_range_end(90.0);
+                    if let Some(mesh) = mi.get_mesh() {
+                        for surf in 0..mesh.get_surface_count() {
+                            let name = mesh.surface_get_material(surf).map(|m| m.get_name().to_string()).unwrap_or_default();
+                            if let Some(mat) = Self::monster_material(&name) {
+                                if name == "Light" {
+                                    lure_mat = Some(mat.clone());
+                                }
+                                mi.set_surface_override_material(surf, &mat);
+                            }
+                        }
+                    }
+                }
+
+                if let Some(mut ap) = find_anim_player(&fish.upcast()) {
+                    let names: Vec<String> = ap.get_animation_list().as_slice().iter().map(|n| n.to_string()).collect();
+                    let pick = |role: &str| names.iter().find(|n| n.ends_with(role)).cloned().unwrap_or_default();
+                    clips = MonsterClips {
+                        normal: pick("Swimming_Normal"),
+                        fast: pick("Swimming_Fast"),
+                        impulse: pick("Swimming_Impulse"),
+                        attack: pick("Attack"),
+                    };
+                    for n in [&clips.normal, &clips.fast, &clips.impulse] {
+                        if let Some(mut a) = ap.get_animation(n.as_str()) {
+                            a.set_loop_mode(godot::classes::animation::LoopMode::LINEAR);
+                        }
+                    }
+                    if !clips.normal.is_empty() {
+                        ap.play_ex().name(clips.normal.as_str()).done();
+                        ap.seek((i as f64 * 0.37).fract() * 2.0);
+                    }
+                    anim = Some(ap);
+                }
+            }
+
+            if anim.is_some() {
+                self.add(&node);
+                let mut mm = Self::material("#ff8a3a", 1.0);
+                mm.set_shading_mode(ShadingMode::UNSHADED);
+                mm.set_transparency(Transparency::ALPHA);
+                let mut torus = TorusMesh::new_gd();
+                torus.set_inner_radius(1.3);
+                torus.set_outer_radius(1.45);
+                let mut marker = Self::mesh_node(&torus, &mm, Vector3::ZERO, false);
+                marker.set_visible(false);
+                self.add(&marker.clone().upcast());
+                self.monsters.push(MonsterView { node, marker, marker_mat: mm, anim, clips, current: "normal", lure_mat });
+                continue;
+            }
+
+            // Fallback: primitive stand-in if the model is missing
             let mut cap = CapsuleMesh::new_gd();
             cap.set_radius(0.55);
             cap.set_height(4.2);
@@ -561,7 +714,7 @@ impl PoolroomsGame {
             let mut marker = Self::mesh_node(&torus, &mm, Vector3::ZERO, false);
             marker.set_visible(false);
             self.add(&marker.clone().upcast());
-            self.monsters.push(MonsterView { node, marker, marker_mat: mm });
+            self.monsters.push(MonsterView { node, marker, marker_mat: mm, anim: None, clips, current: "normal", lure_mat });
         }
     }
 
@@ -713,6 +866,37 @@ impl PoolroomsGame {
             view.node.set_position(v3(m.x, m.y, m.z));
             let pitch = if matches!(m.mode, MonsterMode::Lunging { .. }) { -0.6 } else { 0.0 };
             view.node.set_rotation(v3(pitch, m.yaw, 0.0));
+
+            // Drive the model's animation from the monster's state
+            let role: &'static str = match m.mode {
+                MonsterMode::Stalking { .. } => "impulse",
+                MonsterMode::Surging { .. } => "fast",
+                MonsterMode::Lunging { .. } => "attack",
+                MonsterMode::Patrol => "normal",
+            };
+            if role != view.current {
+                if let Some(ap) = view.anim.as_mut() {
+                    let name = match role {
+                        "impulse" => &view.clips.impulse,
+                        "fast" => &view.clips.fast,
+                        "attack" => &view.clips.attack,
+                        _ => &view.clips.normal,
+                    };
+                    if !name.is_empty() {
+                        let blend = if role == "attack" { 0.12 } else { 0.35 };
+                        ap.play_ex().name(name.as_str()).custom_blend(blend).done();
+                    }
+                }
+                view.current = role;
+            }
+            // Lure: lazy cyan pulse; blood-red throb while it hunts you
+            if let Some(lm) = view.lure_mat.as_mut() {
+                let hunting = role != "normal";
+                let t = now + i as f64;
+                let pulse = if hunting { 0.75 + 0.25 * (t * 14.0).sin() } else { 0.7 + 0.3 * (t * 2.2).sin() };
+                lm.set_emission(if hunting { rgb("#ff2a2a") } else { rgb("#18c8ff") });
+                lm.set_emission_energy_multiplier((6.0 * pulse) as f32);
+            }
             match m.mode {
                 MonsterMode::Stalking { timer } => {
                     let prog = 1.0 - (timer / m.windup.max(0.01)).clamp(0.0, 1.0);

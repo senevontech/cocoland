@@ -130,13 +130,27 @@ Each map has its own visual theme (sky, fog, light, water, terrain, scenery, par
 
 ## 5. Lake Monsters & Water Hazard Mechanics
 
-- **Patrolling Presence**: 4–6 large aquatic monsters (armored crocodile/leviathan silhouettes with protruding dorsal ridges, glowing eyes, and water wake ripples) patrol lanes between slabs.
+- **Patrolling Presence**: The monsters are animated **anglerfish**, a 3D model (Quaternius, CC0; see `client/public/models/CREDITS.md`) loaded with three.js `GLTFLoader`, not built from code primitives.
+  - **Size:** 2.6–4.2m long, so some are merely big and some are horrifying.
+  - **Look:** near-black wet hide, pale fangs, and dead glossy black eyes with a glowing pinprick pupil.
+  - **Lure:** pulses cyan while the monster patrols and throbs blood-red while it stalks you.
+  - **Animation:** follows the monster's state. Patrol uses a slow swim, stalking a creeping pulse, surging a fast swim, and the strike the attack clip.
+  - **Fallback:** if the model can't load, a procedural monster is used instead.
 - **Instant Water Detection**: Water sits at `y = 0`. The moment any player's feet drop to `y <= 0.05` while not supported by a slab, a **Water Splash Event** triggers.
 - **Monster Strikes**: Monsters hunt players standing on lake slabs (never shores or checkpoint islands). A pulsing ring marks the strike zone and tracks the victim, then locks for the final 0.5s (turns red, screen vignette + "JUMP!"). On the breach, anyone in the zone who hasn't moved out or jumped is knocked off the slab. Strike frequency and wind-up time scale with the map (Emerald 7.5s / 1.25s → Rapids 4.6s / 0.95s).
-- **Immediate Summon & Catch**:
-  - No swimming is permitted.
-  - Upon splash, the nearest lake monster snaps toward the player at high surge speed (or erupts right underneath within `0.45s–0.6s`), lunging with open jaws, splashing particles, camera shake, and a monstrous chomp sound.
-  - The caught player is immediately locked out of movement (`caught` state) and either eliminated (spectate) or queued to respawn depending on the active game mode.
+- **Health (lake monsters wound, they don't kill outright)**:
+  - Players have 100 health. A strike or a bite in the water costs 34, so the third wound is a catch. Each wound gives 1.6s of grace, and health regenerates at 7/s after 5s without damage. Respawning restores full health.
+  - **Bite & spit-out**: falling in without the Deep One nearby, the nearest anglerfish bites and the player is flung back onto the nearest safe footing *behind* them (no skipping ahead by diving). No swimming is permitted.
+  - **Catch**: at 0 health the nearest anglerfish surges and seizes the player (`catching` state), who is then eliminated or queued to respawn depending on the mode.
+- **Harpoon** (`Q` / `F` / right mouse; HARPOON on touch): 5s cooldown. It stuns the nearest anglerfish in a 16m forward cone for 4.5s (it sinks and drifts, harmless). The noise carries, though: see below.
+
+### The Deep One
+
+One per lake: a huge serpent (Quaternius *Snake*, CC0) with three human hands (J-Toastie *Rigged Hand*, CC-BY 3.0) on long knuckled arms. It is re-skinned at load time with corpse-pale mottled skin, lumpy asymmetric growths, shrunken black eyes and nine mismatched glowing extra eyes.
+- **Lurking**: deep below, a vast shadow drifting after a randomly chosen player.
+- **Surfacing (often, at random)**: every ~2.5–6s after a 6s grace, it rises beside its target. Its hands break the water first and grip a nearby slab edge (the slab shudders). It then stares for 3–5.5s and sinks back, never breaking eye contact. About 30% of surfacings are *peeks* where only the crown of its skull and its eyes come up. While watching it is harmless: it leans in slowly, sometimes switches its attention to someone else, and on every client it stares at *that viewer's camera* in sudden jerks with its head cocked.
+- **Provoked = instant death**: touching water within 14m of it (30m while it's up), or throwing a harpoon within 26m (45m while up), triggers an unavoidable 0.38s lunge, then it drags the player under. Health doesn't matter.
+- **HUD**: the health panel warns "Something is near", "Something below you" and "It is up · do not throw". A dark vignette and messages ("Don't move. It's looking at you.") appear while it watches.
 
 ---
 
@@ -173,3 +187,14 @@ Each map has its own visual theme (sky, fog, light, water, terrain, scenery, par
   - Instanced palm trees, coastal rocks, and reeds around the shores to maximize detail with minimal draw calls.
 - **Web Audio API Procedural SFX**:
   - Synthesized water ambience, slab footstep thuds, jump whoosh, splash impact, monster surge roar + jaw snap, shove thump, checkpoint chime, and victory fanfare (with mute/volume controls).
+
+### Audio
+- **Recorded sound effects:** all effects are recorded CC0 sounds from OpenGameArt (credits in `client/public/audio/CREDITS.md`), played with **howler.js**. No audio is synthesised in code.
+- **Variety:** every one-shot picks a random variant with slight pitch variation.
+- **Ambient loops per map** crossfade when the map changes:
+  - lapping water on the lake maps;
+  - rain and thunder in Storm Reach;
+  - bubbling magma in Magma Caldera;
+  - a fluorescent hum in the Poolrooms, which drops out during blackouts.
+- **Unlocking:** the first tap or keypress unlocks audio (mobile and autoplay rules) and preloads every effect.
+

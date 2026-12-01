@@ -55,6 +55,33 @@ export const VENT_LAUNCH_SPEED = 14.5;
 export const VENT_THROW = 4.2;
 export const VENT_STUN = 0.35;
 
+// Health: the lake monsters wound, they don't kill outright
+export const PLAYER_MAX_HEALTH = 100;
+export const MONSTER_DAMAGE = 34; // three wounds and you're taken
+export const HURT_GRACE = 1.6;
+export const HEALTH_REGEN_DELAY = 5;
+export const HEALTH_REGEN_RATE = 7; // per second once healing
+
+// Harpoon: stuns a lake monster... and wakes the Deep One
+export const HARPOON_COOLDOWN = 5;
+export const HARPOON_RANGE = 16;
+export const HARPOON_STUN = 4.5;
+
+// The Deep One (serpent)
+export const SERPENT_DEEP_Y = -4.5;
+export const SERPENT_GRACE = 6;
+export const SERPENT_SURFACE_GAP: [number, number] = [2.5, 6];
+export const SERPENT_RISE_TIME = 2.4;
+export const SERPENT_SINK_TIME = 2.2;
+export const SERPENT_STRIKE_TIME = 0.38;
+export const SERPENT_DEVOUR_TIME = 1.5;
+/** Water contact this close to the serpent is fatal (lurking / surfaced) */
+export const SERPENT_WATER_RANGE = 14;
+export const SERPENT_WATER_RANGE_UP = 30;
+/** A harpoon thrown this close to the serpent provokes it (lurking / surfaced) */
+export const SERPENT_PROVOKE_RANGE = 26;
+export const SERPENT_PROVOKE_RANGE_UP = 45;
+
 /** Grace period before the first storm gust */
 export const GUST_GRACE = 6;
 
@@ -174,6 +201,10 @@ export function createInitialSimulation(
       survivalTime: 0,
       deaths: 0,
       shovesLanded: 0,
+      health: PLAYER_MAX_HEALTH,
+      sinceHurt: 99,
+      hurtGrace: 0,
+      harpoonCooldown: 0,
       lastProcessedInputSeq: 0,
     };
   });
@@ -243,6 +274,38 @@ function createMonstersForMap(map: MapDefinition): MonsterState[] {
       strikeCooldown: 3.5 + rng.range(0, map.strikeInterval * 1.4),
     });
   }
+
+  // The Deep One: one per lake, starts far out and deep
+  const sx = rng.range(-map.lakeWidth * 0.2, map.lakeWidth * 0.2);
+  const sz = map.courseLength * 0.55;
+  monsters.push({
+    id: 'serpent',
+    kind: 'serpent',
+    homeX: sx,
+    homeZ: sz,
+    x: sx,
+    y: SERPENT_DEEP_Y,
+    z: sz,
+    yaw: rng.range(0, Math.PI * 2),
+    patrolRadiusX: 0,
+    patrolRadiusZ: 0,
+    patrolSpeed: 0,
+    patrolPhase: rng.range(0, Math.PI * 2),
+    mode: 'lurking',
+    targetPlayerId: null,
+    actionTimer: 0,
+    jawOpen: 0,
+    strikeX: sx,
+    strikeY: 0,
+    strikeZ: sz,
+    strikeWindup: 0,
+    strikeCooldown: SERPENT_GRACE + rng.range(0, 3),
+    gripX: sx,
+    gripY: 0,
+    gripZ: sz,
+    gripSlabId: null,
+    rise: 1,
+  });
   return monsters;
 }
 
@@ -310,6 +373,7 @@ export function stepSimulation(
       if (input) {
         player.lastProcessedInputSeq = input.seq;
       }
+      tickPlayerHealth(player, dt);
       updateAlivePlayer(state, player, input, slabDefMap, dt);
     } else if (player.status === 'catching') {
       player.catchTimer -= dt;
@@ -334,6 +398,7 @@ export function stepSimulation(
   // 4. Player-vs-player soft collision & shoves
   resolvePlayerCollisions(state);
   processShoves(state, inputsByPlayerId);
+  processHarpoons(state, inputsByPlayerId);
 
   // 5. Update monsters (patrol & water-catch surges)
   updateMonsters(state, dt);
@@ -713,9 +778,9 @@ function updateAlivePlayer(
   // Track forward crossing progress
   player.maxProgressZ = Math.max(player.maxProgressZ, clamp(player.z, 0, state.map.courseLength));
 
-  // IMMEDIATE WATER MONSTER TRIGGER
+  // Touching the water: the Deep One takes you if it is near, otherwise a lake monster bites
   if (player.status === 'alive' && !player.grounded && player.y <= WATER_CATCH_Y) {
-    triggerWaterMonsterCatch(state, player);
+    handleWaterContact(state, player);
   }
 }
 
@@ -821,6 +886,178 @@ function resolveSlabSideWalls(
   }
 }
 
+function tickPlayerHealth(player: PlayerState, dt: number): void {
+  player.sinceHurt += dt;
+  player.hurtGrace = Math.max(0, player.hurtGrace - dt);
+  player.harpoonCooldown = Math.max(0, player.harpoonCooldown - dt);
+  if (player.sinceHurt >= HEALTH_REGEN_DELAY && player.health < PLAYER_MAX_HEALTH) {
+    player.health = Math.min(PLAYER_MAX_HEALTH, player.health + HEALTH_REGEN_RATE * dt);
+  }
+}
+
+/** Applies a lake-monster wound. Returns true if it was fatal. Grace frames absorb repeat hits. */
+function woundPlayer(player: PlayerState): boolean {
+  if (player.hurtGrace > 0) return false;
+  player.health = Math.max(0, player.health - MONSTER_DAMAGE);
+  player.sinceHurt = 0;
+  player.hurtGrace = HURT_GRACE;
+  return player.health <= 0;
+}
+
+export function getSerpent(state: SimulationState): MonsterState | null {
+  for (const m of state.monsters) if (m.kind === 'serpent') return m;
+  return null;
+}
+
+export function serpentIsUp(m: MonsterState): boolean {
+  return m.mode === 'rising' || m.mode === 'watching' || m.mode === 'sinking';
+}
+
+/** Whether the serpent would take this player for `cause` right now. */
+export function serpentWouldSeize(state: SimulationState, player: PlayerState, cause: 'water' | 'harpoon'): boolean {
+  const m = getSerpent(state);
+  if (!m || (state.phase !== 'playing' && state.phase !== 'finishing')) return false;
+  if (m.mode === 'striking' || m.mode === 'devouring') return false;
+  const up = serpentIsUp(m);
+  const range =
+    cause === 'water'
+      ? up
+        ? SERPENT_WATER_RANGE_UP
+        : SERPENT_WATER_RANGE
+      : up
+        ? SERPENT_PROVOKE_RANGE_UP
+        : SERPENT_PROVOKE_RANGE;
+  return Math.hypot(m.x - player.x, m.z - player.z) <= range;
+}
+
+/** Provoked: the serpent lunges at `player` and there is no escape. */
+function serpentSeize(state: SimulationState, player: PlayerState): void {
+  const m = getSerpent(state)!;
+  const fromX = m.x;
+  const fromY = m.y;
+  const fromZ = m.z;
+  m.mode = 'striking';
+  m.targetPlayerId = player.id;
+  m.actionTimer = SERPENT_STRIKE_TIME;
+  m.strikeX = player.x;
+  m.strikeY = Math.max(0, player.y);
+  m.strikeZ = player.z;
+  m.rise = 1;
+  m.gripSlabId = null;
+  m.jawOpen = 1;
+  m.yaw = Math.atan2(player.x - m.x, player.z - m.z);
+
+  player.status = 'catching';
+  player.catchTimer = SERPENT_STRIKE_TIME + SERPENT_DEVOUR_TIME;
+  player.health = 0;
+  player.grounded = false;
+  player.standingSlabId = null;
+  player.vx = 0;
+  player.vy = 0;
+  player.vz = 0;
+  player.deaths += 1;
+
+  state.events.push({
+    type: 'serpent_strike',
+    monsterId: m.id,
+    playerId: player.id,
+    x: player.x,
+    y: player.y,
+    z: player.z,
+    tx: fromX,
+    ty: fromY,
+    tz: fromZ,
+  });
+}
+
+function handleWaterContact(state: SimulationState, player: PlayerState): void {
+  if (serpentWouldSeize(state, player, 'water')) {
+    serpentSeize(state, player);
+    return;
+  }
+  const hadGrace = player.hurtGrace > 0;
+  if (woundPlayer(player)) {
+    triggerWaterMonsterCatch(state, player);
+    return;
+  }
+  spitOutPlayer(state, player, hadGrace);
+}
+
+/** A lake monster bites and flings the player back onto the nearest safe footing behind them. */
+function spitOutPlayer(state: SimulationState, player: PlayerState, noDamage: boolean): void {
+  const wx = player.x;
+  const wz = player.z;
+  let best: { x: number; y: number; z: number } | null = null;
+  let bestScore = Infinity;
+  for (let i = 0; i < state.slabs.length; i++) {
+    const rt = state.slabs[i];
+    const def = state.map.slabs[i];
+    if (rt.sinkPhase !== 'idle' || rt.permanentlySunk || rt.y <= 0.08) continue;
+    const hw = Math.max(0, def.width * 0.5 - 0.45);
+    const hd = Math.max(0, def.depth * 0.5 - 0.45);
+    const px = clamp(wx, rt.x - hw, rt.x + hw);
+    const pz = clamp(wz, rt.z - hd, rt.z + hd);
+    // Prefer footing behind you: no skipping ahead by diving in
+    const score = Math.hypot(px - wx, pz - wz) + (rt.z > wz + 0.5 ? 25 : 0);
+    if (score < bestScore) {
+      bestScore = score;
+      best = { x: px, y: rt.y, z: pz };
+    }
+  }
+  if (!state.startShoreSubmerged) {
+    const sx = clamp(wx, -state.map.lakeWidth * 0.5 + 1, state.map.lakeWidth * 0.5 - 1);
+    const score = Math.hypot(sx - wx, 1 - wz);
+    if (score < bestScore) {
+      bestScore = score;
+      best = { x: sx, y: state.map.shoreHeight, z: 1 };
+    }
+  }
+  if (!best) best = { x: player.checkpointX, y: player.checkpointY, z: player.checkpointZ };
+
+  // The nearest lake monster gets the credit
+  let biter: MonsterState | null = null;
+  let bd = Infinity;
+  for (const m of state.monsters) {
+    if (m.kind === 'serpent' || m.mode === 'stunned') continue;
+    const d = Math.hypot(m.x - wx, m.z - wz);
+    if (d < bd) {
+      bd = d;
+      biter = m;
+    }
+  }
+  if (biter && biter.mode === 'patrol') {
+    biter.x = wx - Math.sin(biter.yaw) * 1.2;
+    biter.z = wz - Math.cos(biter.yaw) * 1.2;
+    biter.mode = 'chomping';
+    biter.actionTimer = 0.4;
+    biter.jawOpen = 0.1;
+  }
+
+  player.x = best.x;
+  player.y = best.y + 0.12;
+  player.z = best.z;
+  player.vx = 0;
+  player.vy = 3.2;
+  player.vz = 0;
+  player.grounded = false;
+  player.standingSlabId = null;
+  player.coyoteTimer = 0;
+  player.stunTimer = 0.45;
+
+  state.events.push({
+    type: 'monster_bite',
+    playerId: player.id,
+    monsterId: biter?.id,
+    dir: noDamage ? 0 : 1,
+    x: wx,
+    y: 0,
+    z: wz,
+    tx: best.x,
+    ty: best.y,
+    tz: best.z,
+  });
+}
+
 export function triggerWaterMonsterCatch(state: SimulationState, player: PlayerState): void {
   player.status = 'catching';
   player.catchTimer = CATCH_DURATION;
@@ -837,6 +1074,7 @@ export function triggerWaterMonsterCatch(state: SimulationState, player: PlayerS
   let bestDist = Infinity;
   for (const m of state.monsters) {
     const d = Math.hypot(m.x - player.x, m.z - player.z);
+    if (m.kind === 'serpent' || m.mode === 'stunned') continue;
     const penalty = m.mode === 'patrol' ? 0 : 12;
     if (d + penalty < bestDist) {
       bestDist = d + penalty;
@@ -875,6 +1113,9 @@ function respawnPlayer(state: SimulationState, player: PlayerState): void {
   player.stunTimer = 0;
   player.catchTimer = 0;
   player.respawnTimer = 0;
+  player.health = PLAYER_MAX_HEALTH;
+  player.sinceHurt = 99;
+  player.hurtGrace = HURT_GRACE;
 
   state.events.push({
     type: 'respawn',
@@ -969,6 +1210,56 @@ function processShoves(state: SimulationState, inputsByPlayerId: Map<string, Pla
   }
 }
 
+function processHarpoons(state: SimulationState, inputsByPlayerId: Map<string, PlayerInput>): void {
+  for (const thrower of state.players) {
+    if (thrower.status !== 'alive') continue;
+    const input = inputsByPlayerId.get(thrower.id);
+    if (!input?.harpoon || thrower.harpoonCooldown > 0 || thrower.stunTimer > 0) continue;
+    thrower.harpoonCooldown = HARPOON_COOLDOWN;
+
+    const fwdX = Math.sin(input.yaw);
+    const fwdZ = Math.cos(input.yaw);
+    let target: MonsterState | null = null;
+    let bestScore = Infinity;
+    for (const m of state.monsters) {
+      if (m.kind === 'serpent' || m.mode === 'stunned') continue;
+      const dx = m.x - thrower.x;
+      const dz = m.z - thrower.z;
+      const d = Math.hypot(dx, dz);
+      if (d > HARPOON_RANGE || d < 0.01) continue;
+      const dot = (dx / d) * fwdX + (dz / d) * fwdZ;
+      // Aim cone, or anything right next to you
+      if (dot < 0.5 && d > 5) continue;
+      const score = d * (2 - dot);
+      if (score < bestScore) {
+        bestScore = score;
+        target = m;
+      }
+    }
+
+    if (target) {
+      target.mode = 'stunned';
+      target.actionTimer = HARPOON_STUN;
+      target.targetPlayerId = null;
+      target.jawOpen = 0.6;
+    }
+    state.events.push({
+      type: 'harpoon',
+      playerId: thrower.id,
+      monsterId: target?.id,
+      x: thrower.x + fwdX * 0.4,
+      y: thrower.y + 1.35,
+      z: thrower.z + fwdZ * 0.4,
+      tx: target ? target.x : thrower.x + fwdX * HARPOON_RANGE,
+      ty: target ? Math.max(-0.2, target.y + 0.2) : 0,
+      tz: target ? target.z : thrower.z + fwdZ * HARPOON_RANGE,
+    });
+
+    // The splash and the blood carry. Something far bigger notices.
+    if (serpentWouldSeize(state, thrower, 'harpoon')) serpentSeize(state, thrower);
+  }
+}
+
 function isStrikeableSlab(state: SimulationState, slabId: string | null): boolean {
   if (!slabId || slabId === 'start_shore' || slabId === 'finish_shore') return false;
   const def = state.map.slabs.find((s) => s.id === slabId);
@@ -1032,9 +1323,12 @@ function resolveMonsterStrike(state: SimulationState, m: MonsterState): void {
     p.standingSlabId = null;
     p.coyoteTimer = 0;
     p.stunTimer = 0.55;
+    const hadGrace = p.hurtGrace > 0;
+    const fatal = woundPlayer(p);
 
     state.events.push({
       type: 'monster_hit',
+      dir: hadGrace ? 0 : 1,
       monsterId: m.id,
       playerId: m.targetPlayerId ?? undefined,
       targetId: p.id,
@@ -1042,6 +1336,7 @@ function resolveMonsterStrike(state: SimulationState, m: MonsterState): void {
       y: p.y + 0.6,
       z: p.z,
     });
+    if (fatal) triggerWaterMonsterCatch(state, p);
   }
 }
 
@@ -1051,6 +1346,23 @@ function updateMonsters(state: SimulationState, dt: number): void {
 
   for (let mi = 0; mi < state.monsters.length; mi++) {
     const m = state.monsters[mi];
+    if (m.kind === 'serpent') {
+      updateSerpent(state, m, dt, canStrike);
+      continue;
+    }
+    if (m.mode === 'stunned') {
+      // Harpooned: rolls, sinks and drifts, harmless until it shakes it off
+      m.actionTimer -= dt;
+      m.y = THREE_LERP(m.y, -0.85, Math.min(1, dt * 2));
+      m.yaw += dt * 0.9 * Math.sin(m.actionTimer * 7);
+      m.jawOpen = Math.max(0, m.jawOpen - dt * 0.4);
+      if (m.actionTimer <= 0) {
+        m.mode = 'returning';
+        m.actionTimer = 1.5;
+        m.strikeCooldown = state.map.strikeInterval * 0.8;
+      }
+      continue;
+    }
     if (m.mode === 'patrol') {
       m.patrolPhase += m.patrolSpeed * waveSpeedBoost * dt;
       const targetX = m.homeX + Math.sin(m.patrolPhase) * m.patrolRadiusX;
@@ -1204,6 +1516,305 @@ function updateMonsters(state: SimulationState, dt: number): void {
       }
     }
   }
+}
+
+/** Closest point on a slab's top edge to (x, z), plus that slab. */
+function nearestSlabEdge(
+  state: SimulationState,
+  x: number,
+  z: number,
+  maxDist: number
+): { id: string; x: number; y: number; z: number; d: number } | null {
+  let best: { id: string; x: number; y: number; z: number; d: number } | null = null;
+  for (let i = 0; i < state.slabs.length; i++) {
+    const rt = state.slabs[i];
+    const def = state.map.slabs[i];
+    if (rt.sinkPhase === 'sunk' || rt.permanentlySunk || rt.y <= 0.08) continue;
+    const hw = def.width * 0.5;
+    const hd = def.depth * 0.5;
+    let ex = clamp(x, rt.x - hw, rt.x + hw);
+    let ez = clamp(z, rt.z - hd, rt.z + hd);
+    if (ex > rt.x - hw && ex < rt.x + hw && ez > rt.z - hd && ez < rt.z + hd) {
+      // Inside the footprint: push out to the closest side
+      const dl = ex - (rt.x - hw);
+      const dr = rt.x + hw - ex;
+      const db = ez - (rt.z - hd);
+      const df = rt.z + hd - ez;
+      const mn = Math.min(dl, dr, db, df);
+      if (mn === dl) ex = rt.x - hw;
+      else if (mn === dr) ex = rt.x + hw;
+      else if (mn === db) ez = rt.z - hd;
+      else ez = rt.z + hd;
+    }
+    const d = Math.hypot(ex - x, ez - z);
+    if (d < maxDist && (!best || d < best.d)) best = { id: rt.id, x: ex, y: rt.y, z: ez, d };
+  }
+  return best;
+}
+
+function pickSerpentTarget(state: SimulationState, salt: number): PlayerState | null {
+  const alive = state.players.filter((p) => p.status === 'alive');
+  if (alive.length === 0) return null;
+  return alive[Math.floor(hash01(state.tick * 0.37 + salt) * alive.length) % alive.length];
+}
+
+function serpentGap(state: SimulationState, salt: number): number {
+  const [lo, hi] = SERPENT_SURFACE_GAP;
+  return lo + hash01(state.tick * salt) * (hi - lo);
+}
+
+/**
+ * The Deep One. Shadows a player from far below and surfaces often, at random, beside
+ * them: hauls itself up on a slab by its hands, stares (sometimes only its eyes break the
+ * water), then slips back under. Harmless while it watches... unless you touch the water
+ * near it, or throw a harpoon.
+ */
+function updateSerpent(state: SimulationState, m: MonsterState, dt: number, canAct: boolean): void {
+  m.patrolPhase += dt;
+  const target = state.players.find((p) => p.id === m.targetPlayerId) ?? null;
+
+  if ((m.mode === 'rising' || m.mode === 'watching') && !canAct) {
+    m.mode = 'sinking';
+    m.actionTimer = SERPENT_SINK_TIME;
+  }
+
+  if (m.mode === 'lurking') {
+    let t = target && target.status === 'alive' ? target : null;
+    m.actionTimer -= dt;
+    if (!t || m.actionTimer <= 0) {
+      t = pickSerpentTarget(state, m.patrolPhase);
+      m.targetPlayerId = t?.id ?? null;
+      m.actionTimer = 6 + hash01(state.tick + 5.1) * 6;
+    }
+    // Drift beneath them, a little behind and to one side, in long lazy S-curves
+    const gx = t ? t.x + Math.sin(m.patrolPhase * 0.31) * 5 : m.homeX + Math.sin(m.patrolPhase * 0.2) * 8;
+    const gz = t ? t.z - 3 + Math.cos(m.patrolPhase * 0.23) * 4 : m.homeZ + Math.cos(m.patrolPhase * 0.17) * 10;
+    const dx = gx - m.x;
+    const dz = gz - m.z;
+    const d = Math.hypot(dx, dz);
+    if (d > 0.2) {
+      const speed = d > 30 ? 9 : d > 12 ? 5 : 2.6;
+      const step = Math.min(d, speed * dt);
+      m.x += (dx / d) * step;
+      m.z += (dz / d) * step;
+      turnToward(m, Math.atan2(dx, dz), dt * 1.2);
+    }
+    m.y = THREE_LERP(m.y, SERPENT_DEEP_Y + Math.sin(m.patrolPhase * 0.6) * 0.4, Math.min(1, dt * 1.5));
+    m.jawOpen = Math.max(0, m.jawOpen - dt);
+
+    if (canAct) {
+      m.strikeCooldown -= dt;
+      if (m.strikeCooldown <= 0 && t) {
+        // Come up beside them, hands on the nearest slab edge
+        const side = hash01(state.tick * 1.7) < 0.5 ? -1 : 1;
+        const ang = t.yaw + side * (0.9 + hash01(state.tick * 2.3) * 1.3);
+        const reach = 4.5 + hash01(state.tick * 3.1) * 3.5;
+        let sx = t.x + Math.sin(ang) * reach;
+        let sz = t.z + Math.cos(ang) * reach;
+        const edge = nearestSlabEdge(state, sx, sz, 9);
+        if (edge) {
+          // Body sits in the water just off the edge, head over the slab
+          let ox = sx - edge.x;
+          let oz = sz - edge.z;
+          let ol = Math.hypot(ox, oz);
+          if (ol < 0.01) {
+            ox = edge.x - t.x;
+            oz = edge.z - t.z;
+            ol = Math.hypot(ox, oz) || 1;
+          }
+          sx = edge.x + (ox / ol) * 2.2;
+          sz = edge.z + (oz / ol) * 2.2;
+          m.gripSlabId = edge.id;
+          m.gripX = edge.x;
+          m.gripY = edge.y;
+          m.gripZ = edge.z;
+        } else {
+          m.gripSlabId = null;
+          m.gripX = sx;
+          m.gripZ = sz;
+        }
+        const half = state.map.lakeWidth * 0.5 - 1.5;
+        m.strikeX = clamp(sx, -half, half);
+        m.strikeZ = sz;
+        m.strikeY = 0;
+        m.rise = hash01(state.tick * 4.9) < 0.3 ? 0.35 : 1; // sometimes only the eyes come up
+        m.mode = 'rising';
+        m.actionTimer = SERPENT_RISE_TIME;
+        state.events.push({ type: 'serpent_rise', monsterId: m.id, playerId: t.id, x: m.strikeX, y: 0, z: m.strikeZ });
+      } else if (m.strikeCooldown <= 0) {
+        m.strikeCooldown = 1;
+      }
+    }
+    return;
+  }
+
+  if (m.mode === 'rising') {
+    m.actionTimer -= dt;
+    const k = 1 - Math.max(0, m.actionTimer) / SERPENT_RISE_TIME;
+    m.x = THREE_LERP(m.x, m.strikeX, Math.min(1, dt * 3));
+    m.z = THREE_LERP(m.z, m.strikeZ, Math.min(1, dt * 3));
+    m.y = SERPENT_DEEP_Y * (1 - k * k * (3 - 2 * k));
+    faceSerpent(m, target, dt, 2);
+    shakeGripSlab(state, m, 0.03 * k);
+    if (m.actionTimer <= 0) {
+      m.mode = 'watching';
+      m.y = 0;
+      m.actionTimer = (m.rise ?? 1) < 0.5 ? 2 + hash01(state.tick) * 1.5 : 3 + hash01(state.tick) * 2.5;
+    }
+    return;
+  }
+
+  if (m.mode === 'watching') {
+    m.actionTimer -= dt;
+    // Sometimes its attention jerks to someone else close by
+    if (hash01(state.tick * 0.91) < dt * 0.25) {
+      let other: PlayerState | null = null;
+      let od = 25;
+      for (const p of state.players) {
+        if (p.status !== 'alive' || p.id === m.targetPlayerId) continue;
+        const d = Math.hypot(p.x - m.x, p.z - m.z);
+        if (d < od) {
+          od = d;
+          other = p;
+        }
+      }
+      if (other) m.targetPlayerId = other.id;
+    }
+    // Leans in, slowly, toward whoever it is watching
+    if (target && target.status === 'alive') {
+      const dx = target.x - m.x;
+      const dz = target.z - m.z;
+      const d = Math.hypot(dx, dz);
+      const fromSpot = Math.hypot(m.x - m.strikeX, m.z - m.strikeZ);
+      if (d > 2.5 && fromSpot < 1.6) {
+        m.x += (dx / d) * 0.3 * dt;
+        m.z += (dz / d) * 0.3 * dt;
+      }
+    }
+    faceSerpent(m, target, dt, 4);
+    if (m.gripSlabId) {
+      const edge = nearestSlabEdge(state, m.gripX ?? m.x, m.gripZ ?? m.z, 3);
+      if (edge && edge.id === m.gripSlabId) {
+        m.gripX = edge.x;
+        m.gripY = edge.y;
+        m.gripZ = edge.z;
+      } else {
+        m.gripSlabId = null; // its slab sank or slid away
+      }
+    }
+    shakeGripSlab(state, m, 0.035);
+    m.jawOpen = Math.min(0.55, m.jawOpen + dt * 0.12);
+    m.y = Math.sin(m.patrolPhase * 1.3) * 0.08;
+    if (m.actionTimer <= 0) {
+      m.mode = 'sinking';
+      m.actionTimer = SERPENT_SINK_TIME;
+      state.events.push({ type: 'serpent_sink', monsterId: m.id, x: m.x, y: 0, z: m.z });
+    }
+    return;
+  }
+
+  if (m.mode === 'sinking') {
+    m.actionTimer -= dt;
+    const k = 1 - Math.max(0, m.actionTimer) / SERPENT_SINK_TIME;
+    // Backs away without breaking eye contact
+    m.x -= Math.sin(m.yaw) * 0.9 * dt;
+    m.z -= Math.cos(m.yaw) * 0.9 * dt;
+    m.y = Math.min(m.y, SERPENT_DEEP_Y * k * k);
+    m.jawOpen = Math.max(0, m.jawOpen - dt * 0.5);
+    if (k > 0.5) m.gripSlabId = null;
+    if (m.actionTimer <= 0) {
+      m.mode = 'lurking';
+      m.actionTimer = 0;
+      m.gripSlabId = null;
+      m.strikeCooldown = serpentGap(state, 6.7);
+    }
+    return;
+  }
+
+  if (m.mode === 'striking') {
+    m.actionTimer -= dt;
+    const k = Math.min(1, dt * 14);
+    // Stop a neck-length short so the jaws, not the body, arrive on them
+    const dx = m.strikeX - m.x;
+    const dz = m.strikeZ - m.z;
+    const d = Math.hypot(dx, dz);
+    if (d > 2.2) {
+      m.x += dx * k * (1 - 2.2 / d);
+      m.z += dz * k * (1 - 2.2 / d);
+    }
+    if (d > 0.01) m.yaw = Math.atan2(dx, dz);
+    m.y = THREE_LERP(m.y, Math.max(0, m.strikeY - 0.6), k);
+    m.jawOpen = 1;
+    if (target) holdPrey(target, m.strikeX, m.strikeY, m.strikeZ);
+    if (m.actionTimer <= 0) {
+      m.mode = 'devouring';
+      m.actionTimer = SERPENT_DEVOUR_TIME;
+      m.jawOpen = 0.1;
+      state.events.push({
+        type: 'serpent_kill',
+        monsterId: m.id,
+        playerId: m.targetPlayerId ?? undefined,
+        x: m.strikeX,
+        y: m.strikeY,
+        z: m.strikeZ,
+      });
+    }
+    return;
+  }
+
+  if (m.mode === 'devouring') {
+    m.actionTimer -= dt;
+    const k = 1 - Math.max(0, m.actionTimer) / SERPENT_DEVOUR_TIME;
+    // Shakes them, then drags them down
+    m.yaw += Math.sin(k * 40) * dt * 2.5 * (1 - k);
+    const startY = Math.max(0, m.strikeY - 0.6);
+    m.y = startY + (SERPENT_DEEP_Y - startY) * Math.max(0, (k - 0.25) / 0.75) ** 1.5;
+    m.jawOpen = 0.05;
+    if (target && target.status === 'catching') {
+      holdPrey(target, m.x + Math.sin(m.yaw) * 2.2, m.y + 0.5, m.z + Math.cos(m.yaw) * 2.2);
+    }
+    if (m.actionTimer <= 0) {
+      m.mode = 'lurking';
+      m.targetPlayerId = null;
+      m.actionTimer = 0;
+      m.strikeCooldown = serpentGap(state, 8.3);
+    }
+  }
+}
+
+function turnToward(m: MonsterState, yaw: number, k: number): void {
+  let dy = yaw - m.yaw;
+  while (dy > Math.PI) dy -= Math.PI * 2;
+  while (dy < -Math.PI) dy += Math.PI * 2;
+  m.yaw += dy * Math.min(1, k);
+}
+
+function holdPrey(p: PlayerState, x: number, y: number, z: number): void {
+  p.x = x;
+  p.y = y;
+  p.z = z;
+  p.vx = 0;
+  p.vy = 0;
+  p.vz = 0;
+}
+
+function faceSerpent(m: MonsterState, target: PlayerState | null, dt: number, rate: number): void {
+  if (!target) return;
+  turnToward(m, Math.atan2(target.x - m.x, target.z - m.z), dt * rate);
+}
+
+/** The slab it hauls itself up on shudders under its weight. */
+function shakeGripSlab(state: SimulationState, m: MonsterState, amount: number): void {
+  if (!m.gripSlabId) return;
+  const rt = state.slabs.find((s) => s.id === m.gripSlabId);
+  if (!rt || rt.sinkPhase !== 'idle') return;
+  const dx = (m.gripX ?? rt.x) - rt.x;
+  const dz = (m.gripZ ?? rt.z) - rt.z;
+  const l = Math.hypot(dx, dz) || 1;
+  // Tip toward the hands, with a nervous tremor
+  const tremor = Math.sin(m.patrolPhase * 31) * 0.25 + 0.75;
+  rt.tiltX = (dz / l) * amount * tremor;
+  rt.tiltZ = (-dx / l) * amount * tremor;
 }
 
 function evaluateMatchState(state: SimulationState, dt: number): void {

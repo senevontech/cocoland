@@ -14,10 +14,12 @@
     "build:server": "vite build --mode server && tsc -p tsconfig.server.json"
   },
   "dependencies": {
+    "howler": "2.2.4",
     "three": "^0.174.0",
     "ws": "^8.18.1"
   },
   "devDependencies": {
+    "@types/howler": "2.2.12",
     "@types/node": "^22.13.10",
     "@types/three": "^0.174.0",
     "@types/ws": "^8.18.0",

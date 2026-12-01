@@ -26,6 +26,16 @@ interface StrikeMarker {
 
 const STRIKE_MARKER_RADIUS = 1.45;
 
+/** A thrown harpoon in flight (purely visual; the hit is resolved in the simulation). */
+interface HarpoonFx {
+  mesh: THREE.Mesh;
+  from: THREE.Vector3;
+  to: THREE.Vector3;
+  t: number;
+  dur: number;
+  hit: boolean;
+}
+
 export class GameEngine {
   public readonly renderer: THREE.WebGLRenderer;
   public readonly scene = new THREE.Scene();
@@ -45,6 +55,10 @@ export class GameEngine {
   private landingRing!: THREE.Mesh;
   private landingMat!: THREE.MeshBasicMaterial;
   private readonly tmpDir = new THREE.Vector3();
+  private readonly harpoons: HarpoonFx[] = [];
+  private readonly harpoonGeo = new THREE.CylinderGeometry(0.035, 0.035, 1.6, 5).rotateX(Math.PI / 2);
+  private readonly harpoonMat = new THREE.MeshStandardMaterial({ color: '#3b3530', metalness: 0.6, roughness: 0.4 });
+  private serpentRippleTimer = 0;
   public readonly isTouch = isTouchDevice();
 
   constructor(private readonly container: HTMLElement) {
@@ -129,6 +143,7 @@ export class GameEngine {
 
     this.world = new WorldRenderer(this.scene, this.renderer, map, mode, this.highQuality);
     this.cameraController.ceilingY = map.ceilingY ?? Infinity;
+    SoundEngine.setAmbience(map.theme ?? 'tropical');
     // Nothing past the fog is visible: clip the camera there (big win on huge square maps)
     const cam = this.cameraController.camera;
     cam.far = this.world.viewDistance;
@@ -173,6 +188,8 @@ export class GameEngine {
       mk.fillMat.dispose();
     }
     this.strikeMarkers.clear();
+    for (const h of this.harpoons) this.scene.remove(h.mesh);
+    this.harpoons.length = 0;
     this.landingRing.visible = false;
   }
 
@@ -214,6 +231,8 @@ export class GameEngine {
     }
 
     this.syncStrikeMarkers(monsters);
+    this.updateSerpentWake(monsters, dt);
+    this.updateHarpoons(dt);
     this.updateLandingIndicator(localPlayer, slabs, startShoreSubmerged);
 
     this.processVisualEvents(events);
@@ -244,6 +263,50 @@ export class GameEngine {
     }
     this.particles.update(dt);
     this.renderFrame();
+  }
+
+  /** Water churning around the serpent while it hauls itself out or slides back under. */
+  private updateSerpentWake(monsters: MonsterState[], dt: number): void {
+    const s = monsters.find((m) => m.kind === 'serpent');
+    if (!s || !this.world) return;
+    const breaching = s.mode === 'rising' || s.mode === 'sinking' || s.mode === 'striking' || s.mode === 'devouring';
+    const watching = s.mode === 'watching';
+    if (!breaching && !watching) return;
+    this.serpentRippleTimer -= dt;
+    if (this.serpentRippleTimer > 0) return;
+    this.serpentRippleTimer = breaching ? 0.18 : 0.7;
+    const a = Math.random() * Math.PI * 2;
+    const r = Math.random() * 2.2;
+    const x = s.x + Math.cos(a) * r;
+    const z = s.z + Math.sin(a) * r;
+    this.world.water.addSplashRipple(x, z, breaching ? 0.9 : 0.4);
+    if (breaching && s.y > -3.5) this.particles.emitSplash(x, 0, z, 10, 0.9);
+  }
+
+  private updateHarpoons(dt: number): void {
+    for (let i = this.harpoons.length - 1; i >= 0; i--) {
+      const h = this.harpoons[i];
+      h.t += dt;
+      const k = Math.min(1, h.t / h.dur);
+      h.mesh.position.lerpVectors(h.from, h.to, k);
+      h.mesh.position.y += Math.sin(k * Math.PI) * 0.6;
+      if (k >= 1) {
+        this.particles.emitSplash(h.to.x, Math.max(0, h.to.y), h.to.z, h.hit ? 26 : 12, h.hit ? 1.1 : 0.7);
+        this.world?.water.addSplashRipple(h.to.x, h.to.z, h.hit ? 1.0 : 0.6);
+        this.scene.remove(h.mesh);
+        this.harpoons.splice(i, 1);
+      }
+    }
+  }
+
+  private launchHarpoon(ev: SimEvent): void {
+    const from = new THREE.Vector3(ev.x, ev.y, ev.z);
+    const to = new THREE.Vector3(ev.tx ?? ev.x, ev.ty ?? 0, ev.tz ?? ev.z);
+    const mesh = new THREE.Mesh(this.harpoonGeo, this.harpoonMat);
+    mesh.position.copy(from);
+    mesh.lookAt(to);
+    this.scene.add(mesh);
+    this.harpoons.push({ mesh, from, to, t: 0, dur: Math.max(0.12, from.distanceTo(to) / 45), hit: !!ev.monsterId });
   }
 
   /** Pulsing red danger zones under telegraphed monster strikes. */
@@ -394,6 +457,54 @@ export class GameEngine {
           this.world?.water.addSplashRipple(ev.x, ev.z, 1.1);
           this.particles.emitSplash(ev.x, 0.1, ev.z, 22, 1.0);
           if (isLocal) this.cameraController.triggerShake(0.48);
+          break;
+        case 'monster_bite':
+          SoundEngine.playBite();
+          this.world?.water.addSplashRipple(ev.x, ev.z, 1.2);
+          this.particles.emitSplash(ev.x, 0, ev.z, 30, 1.2);
+          if (ev.tx !== undefined) this.particles.emitDust(ev.tx, ev.ty ?? 0, ev.tz ?? 0, 10);
+          if (isLocal) {
+            this.cameraController.triggerShake(0.45);
+            vibrate([70, 40, 90]);
+          }
+          break;
+        case 'harpoon':
+          SoundEngine.playHarpoon();
+          this.launchHarpoon(ev);
+          break;
+        case 'serpent_rise': {
+          const cam = this.cameraController.camera.position;
+          const d = Math.hypot(cam.x - ev.x, cam.z - ev.z);
+          if (d < 45) SoundEngine.playSerpentRise(Math.max(0.35, 1 - d / 45));
+          this.world?.water.addSplashRipple(ev.x, ev.z, 1.6);
+          if (ev.playerId === this.localPlayerId) {
+            this.cameraController.triggerShake(0.12);
+            vibrate([20, 60, 20]);
+          }
+          break;
+        }
+        case 'serpent_sink':
+          this.world?.water.addSplashRipple(ev.x, ev.z, 1.2);
+          break;
+        case 'serpent_strike': {
+          SoundEngine.playSerpentStrike();
+          this.world?.water.addSplashRipple(ev.tx ?? ev.x, ev.tz ?? ev.z, 2.2);
+          this.particles.emitSplash(ev.tx ?? ev.x, 0, ev.tz ?? ev.z, 60, 2.2);
+          this.particles.emitSplash(ev.x, Math.max(0, ev.y), ev.z, 40, 1.6);
+          const cam = this.cameraController.camera.position;
+          if (isLocal) {
+            this.cameraController.triggerShake(0.9);
+            vibrate([200, 60, 300]);
+          } else if (Math.hypot(cam.x - ev.x, cam.z - ev.z) < 30) {
+            this.cameraController.triggerShake(0.35);
+          }
+          break;
+        }
+        case 'serpent_kill':
+          SoundEngine.playSerpentKill();
+          this.particles.emitSplash(ev.x, Math.max(0, ev.y), ev.z, 50, 1.8);
+          this.world?.water.addSplashRipple(ev.x, ev.z, 2.0);
+          if (isLocal) this.cameraController.triggerShake(0.7);
           break;
         case 'shove':
           SoundEngine.playShove();

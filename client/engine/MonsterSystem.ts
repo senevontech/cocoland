@@ -1,13 +1,26 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import type { MonsterState } from '@shared/types';
+import { clone as cloneSkinned } from 'three/examples/jsm/utils/SkeletonUtils.js';
 import { TextureFactory } from './TextureFactory';
+import { MonsterAssets, type MonsterTemplate } from './MonsterAssets';
+import { SerpentRenderer } from './SerpentRenderer';
 
 interface MonsterRig {
   root: THREE.Group;
-  upperJaw: THREE.Group;
-  lowerJaw: THREE.Group;
-  tailSegs: THREE.Group[];
+  phase?: number;
+  // Model rig (GLB)
+  mixer?: THREE.AnimationMixer;
+  actions?: Map<string, THREE.AnimationAction>;
+  current?: string;
+  glow?: THREE.Sprite;
+  glowMat?: THREE.SpriteMaterial;
+  pupils?: THREE.Sprite[];
+  pupilMat?: THREE.SpriteMaterial;
+  // Procedural fallback rig
+  upperJaw?: THREE.Group;
+  lowerJaw?: THREE.Group;
+  tailSegs?: THREE.Group[];
 }
 
 function createTaperedBodyGeo(): THREE.BufferGeometry {
@@ -213,24 +226,201 @@ class MonsterKit {
 /** Monsters further than this from the camera are not drawn (they'd be lost in the fog). */
 const MONSTER_DRAW_RANGE = 70;
 
+type ClipName = 'Swimming_Normal' | 'Swimming_Fast' | 'Swimming_Impulse' | 'Attack';
+
+/** Which model animation plays for each simulation mode. */
+function clipFor(mode: MonsterState['mode']): ClipName {
+  switch (mode) {
+    case 'stalking':
+      return 'Swimming_Impulse';
+    case 'surging':
+    case 'returning':
+      return 'Swimming_Fast';
+    case 'lunging':
+    case 'chomping':
+      return 'Attack';
+    default:
+      return 'Swimming_Normal';
+  }
+}
+
+function hash01(s: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 16777619);
+  return ((h >>> 0) % 10000) / 10000;
+}
+
+let glowTexture: THREE.Texture | null = null;
+function getGlowTexture(): THREE.Texture {
+  if (glowTexture) return glowTexture;
+  const c = document.createElement('canvas');
+  c.width = c.height = 64;
+  const g = c.getContext('2d')!;
+  const grad = g.createRadialGradient(32, 32, 0, 32, 32, 32);
+  grad.addColorStop(0, 'rgba(255,255,255,1)');
+  grad.addColorStop(0.25, 'rgba(255,255,255,0.55)');
+  grad.addColorStop(1, 'rgba(255,255,255,0)');
+  g.fillStyle = grad;
+  g.fillRect(0, 0, 64, 64);
+  glowTexture = new THREE.CanvasTexture(c);
+  return glowTexture;
+}
+
+const LURE_IDLE = new THREE.Color('#7ff3ff');
+const LURE_HUNT = new THREE.Color('#ff2a2a');
+const PUPIL_IDLE = new THREE.Color('#ffd27a');
+const PUPIL_HUNT = new THREE.Color('#ff1e1e');
+
 export class MonsterSystem {
   public readonly root = new THREE.Group();
   private readonly rigs = new Map<string, MonsterRig>();
   private readonly kit = new MonsterKit();
   private readonly tmp = new THREE.Vector3();
   private swimTime = 0;
+  private readonly unsubscribe: () => void;
+
+  private serpent: SerpentRenderer | null = null;
 
   constructor(initialMonsters: MonsterState[]) {
     for (const m of initialMonsters) {
-      const rig = this.createMonsterRig();
-      rig.root.position.set(m.x, m.y, m.z);
-      rig.root.rotation.y = m.yaw;
-      this.root.add(rig.root);
-      this.rigs.set(m.id, rig);
+      if (m.kind === 'serpent') this.ensureSerpent();
+      else this.addRig(m);
     }
+    // Swap procedural stand-ins for the real model as soon as it has loaded
+    this.unsubscribe = MonsterAssets.onReady(() => {
+      for (const [id, rig] of this.rigs) {
+        if (rig.mixer) continue;
+        const pos = rig.root.position.clone();
+        const yaw = rig.root.rotation.y;
+        this.removeRig(id);
+        const fresh = this.createRig(id);
+        fresh.root.position.copy(pos);
+        fresh.root.rotation.y = yaw;
+        this.root.add(fresh.root);
+        this.rigs.set(id, fresh);
+      }
+    });
+    void MonsterAssets.load();
   }
 
-  private createMonsterRig(): MonsterRig {
+  private ensureSerpent(): SerpentRenderer {
+    if (!this.serpent) {
+      this.serpent = new SerpentRenderer();
+      this.root.add(this.serpent.root);
+    }
+    return this.serpent;
+  }
+
+  private addRig(m: MonsterState): MonsterRig {
+    const rig = this.createRig(m.id);
+    rig.root.position.set(m.x, m.y, m.z);
+    rig.root.rotation.y = m.yaw;
+    this.root.add(rig.root);
+    this.rigs.set(m.id, rig);
+    return rig;
+  }
+
+  private removeRig(id: string): void {
+    const rig = this.rigs.get(id);
+    if (!rig) return;
+    rig.mixer?.stopAllAction();
+    rig.glowMat?.dispose();
+    rig.pupilMat?.dispose();
+    this.root.remove(rig.root);
+    this.rigs.delete(id);
+  }
+
+  private createRig(id: string): MonsterRig {
+    const t = MonsterAssets.template;
+    return t ? this.createModelRig(id, t) : this.createProceduralRig();
+  }
+
+  /** Skinned anglerfish clone with its own animation mixer and lure glow. */
+  private createModelRig(id: string, t: MonsterTemplate): MonsterRig {
+    const root = new THREE.Group();
+    root.rotation.order = 'YXZ';
+    const model = cloneSkinned(t.scene) as THREE.Group;
+    // Size spread: some are merely big, some are horrifying
+    const length = 2.6 + hash01(id) * 1.6;
+    model.scale.setScalar(t.unitScale * length);
+    root.add(model);
+
+    const mixer = new THREE.AnimationMixer(model);
+    const actions = new Map<string, THREE.AnimationAction>();
+    for (const name of ['Swimming_Normal', 'Swimming_Fast', 'Swimming_Impulse', 'Attack'] as ClipName[]) {
+      const clip = t.clips.get(name);
+      if (!clip) continue;
+      const action = mixer.clipAction(clip);
+      if (name === 'Attack') {
+        action.setLoop(THREE.LoopOnce, 1);
+        action.clampWhenFinished = true;
+      }
+      actions.set(name, action);
+    }
+    const idle = actions.get('Swimming_Normal');
+    if (idle) {
+      idle.play();
+      idle.time = hash01(id + 'phase') * idle.getClip().duration;
+      idle.timeScale = 0.75 + hash01(id + 'speed') * 0.4;
+    }
+
+    // Glow halo around the lure bulb, hung on the head bone so it sways with the animation
+    const glowMat = new THREE.SpriteMaterial({
+      map: getGlowTexture(),
+      color: LURE_IDLE.clone(),
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      toneMapped: false,
+    });
+    const glow = new THREE.Sprite(glowMat);
+    let bone: THREE.Object3D | undefined;
+    model.traverse((o) => {
+      if (!bone && o.name === t.lureBone) bone = o;
+    });
+    if (bone) {
+      bone.add(glow);
+      glow.position.copy(t.lureOffset);
+      model.updateMatrixWorld(true);
+      const s = new THREE.Vector3();
+      bone.getWorldScale(s);
+      glow.userData.baseScale = (0.55 * length) / 3.2 / Math.max(1e-6, s.x);
+    } else {
+      root.add(glow);
+      glow.position.set(0, length * 0.35, length * 0.55);
+      glow.userData.baseScale = 0.55;
+    }
+    glow.scale.setScalar(glow.userData.baseScale);
+
+    // Pinprick pupils glowing in the dead black eyes
+    const pupilMat = new THREE.SpriteMaterial({
+      map: getGlowTexture(),
+      color: PUPIL_IDLE.clone(),
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      toneMapped: false,
+    });
+    const pupils: THREE.Sprite[] = [];
+    if (bone) {
+      const s = new THREE.Vector3();
+      bone.getWorldScale(s);
+      for (const off of t.eyeOffsets) {
+        const p = new THREE.Sprite(pupilMat);
+        p.position.copy(off);
+        p.renderOrder = 3;
+        p.userData.baseScale = (0.16 * length) / 3.2 / Math.max(1e-6, s.x);
+        p.scale.setScalar(p.userData.baseScale);
+        bone.add(p);
+        pupils.push(p);
+      }
+    }
+
+    return { root, mixer, actions, current: 'Swimming_Normal', glow, glowMat, pupils, pupilMat, phase: hash01(id) * 10 };
+  }
+
+  /** Fallback while the model loads (or if it can't): the old procedural monster. */
+  private createProceduralRig(): MonsterRig {
     const k = this.kit;
     const root = new THREE.Group();
     root.rotation.order = 'YXZ';
@@ -250,7 +440,6 @@ export class MonsterSystem {
     lowerJaw.add(new THREE.Mesh(k.jaw, k.hideMat), new THREE.Mesh(k.lowerTeeth, k.teethMat));
     root.add(upperJaw, lowerJaw);
 
-    // Sinuous 3-segment articulated tail
     const tailSegs: THREE.Group[] = [];
     let parent: THREE.Group = root;
     for (let s = 0; s < 3; s++) {
@@ -264,20 +453,19 @@ export class MonsterSystem {
       parent = pivot;
     }
 
-    return { root, upperJaw, lowerJaw, tailSegs };
+    return { root, upperJaw, lowerJaw, tailSegs, phase: 0 };
   }
 
   /** `camera` enables distance culling across the (very large) lake. */
-  public sync(monsters: MonsterState[], dt: number, camera?: { x: number; z: number }): void {
+  public sync(monsters: MonsterState[], dt: number, camera?: { x: number; y: number; z: number }): void {
     this.swimTime += dt;
 
     for (const m of monsters) {
-      let rig = this.rigs.get(m.id);
-      if (!rig) {
-        rig = this.createMonsterRig();
-        this.root.add(rig.root);
-        this.rigs.set(m.id, rig);
+      if (m.kind === 'serpent') {
+        this.ensureSerpent().sync(m, dt, camera);
+        continue;
       }
+      const rig = this.rigs.get(m.id) ?? this.addRig(m);
 
       const visible = !camera || (m.x - camera.x) ** 2 + (m.z - camera.z) ** 2 < MONSTER_DRAW_RANGE * MONSTER_DRAW_RANGE;
       rig.root.visible = visible;
@@ -294,24 +482,64 @@ export class MonsterSystem {
       rig.root.rotation.y += diff * Math.min(1, dt * 14);
 
       // Nose up while breaching out of the water
-      const targetPitch = m.mode === 'lunging' ? -0.6 : m.mode === 'stalking' ? -0.08 : 0;
+      const targetPitch = m.mode === 'lunging' ? -0.6 : m.mode === 'stalking' ? -0.08 : m.mode === 'stunned' ? 0.5 : 0;
       rig.root.rotation.x += (targetPitch - rig.root.rotation.x) * Math.min(1, dt * 10);
 
+      if (rig.mixer && rig.actions) {
+        this.animateModel(rig, m, dt);
+        continue;
+      }
+
+      // Procedural fallback animation
       const speedFactor = m.mode === 'surging' || m.mode === 'lunging' ? 15 : m.mode === 'stalking' ? 9.5 : 5.5;
-      // Traveling S-wave down the 3 tail segments
-      rig.tailSegs.forEach((seg, idx) => {
+      rig.tailSegs?.forEach((seg, idx) => {
         seg.rotation.y = Math.sin(this.swimTime * speedFactor + m.patrolPhase - idx * 0.85) * (0.28 + idx * 0.1);
       });
-      // Gentle body roll stands in for the old per-limb paddling
       rig.root.rotation.z = Math.sin(this.swimTime * speedFactor * 0.5 + m.patrolPhase) * 0.05;
-
       const jawAngle = m.jawOpen * 0.62;
-      rig.upperJaw.rotation.x = -jawAngle * 0.65;
-      rig.lowerJaw.rotation.x = jawAngle * 0.85;
+      if (rig.upperJaw) rig.upperJaw.rotation.x = -jawAngle * 0.65;
+      if (rig.lowerJaw) rig.lowerJaw.rotation.x = jawAngle * 0.85;
+    }
+  }
+
+  private animateModel(rig: MonsterRig, m: MonsterState, dt: number): void {
+    const want = clipFor(m.mode);
+    if (want !== rig.current) {
+      const from = rig.actions!.get(rig.current!);
+      const to = rig.actions!.get(want);
+      if (to) {
+        to.reset();
+        to.timeScale = want === 'Attack' ? 1.25 : 1;
+        to.play();
+        if (from) to.crossFadeFrom(from, want === 'Attack' ? 0.12 : 0.35, false);
+        rig.current = want;
+      }
+    }
+    rig.mixer!.update(dt);
+
+    // Lure: lazy cyan pulse while patrolling, blood-red throb while hunting you
+    if (rig.glow && rig.glowMat) {
+      const hunting = m.mode === 'stalking' || m.mode === 'lunging' || m.mode === 'surging';
+      const t = this.swimTime + (rig.phase ?? 0);
+      const pulse = hunting ? 0.75 + 0.25 * Math.sin(t * 14) : 0.7 + 0.3 * Math.sin(t * 2.2);
+      rig.glowMat.color.lerp(hunting ? LURE_HUNT : LURE_IDLE, Math.min(1, dt * 6));
+      rig.glowMat.opacity = pulse;
+      rig.glow.scale.setScalar(rig.glow.userData.baseScale * (hunting ? 1.5 : 1) * (0.85 + pulse * 0.3));
+    }
+    // Pupils: dim amber while idle, flaring red and swelling when it locks on to you
+    if (rig.pupils && rig.pupilMat) {
+      const hunting = m.mode === 'stalking' || m.mode === 'lunging' || m.mode === 'surging';
+      rig.pupilMat.color.lerp(hunting ? PUPIL_HUNT : PUPIL_IDLE, Math.min(1, dt * 8));
+      rig.pupilMat.opacity = hunting ? 1 : 0.75;
+      for (const p of rig.pupils) p.scale.setScalar(p.userData.baseScale * (hunting ? 1.6 : 1));
     }
   }
 
   public dispose(): void {
+    this.unsubscribe();
+    for (const id of [...this.rigs.keys()]) this.removeRig(id);
+    this.serpent?.dispose();
+    this.serpent = null;
     this.kit.dispose();
   }
 }

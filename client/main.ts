@@ -2,18 +2,30 @@ import { getMapDefinition } from '@shared/maps';
 import { createInitialSimulation } from '@shared/simulation';
 import type { BotDifficulty, GameMode, MapId } from '@shared/types';
 import { SoundEngine } from './audio/SoundEngine';
+import { MonsterAssets } from './engine/MonsterAssets';
+import { SerpentAssets } from './engine/SerpentAssets';
 import { GameEngine } from './game/GameEngine';
 import { LocalSession, type LocalMatchOptions } from './game/LocalSession';
 import { OnlineSession } from './game/OnlineSession';
 import { isTouchDevice, TouchControls } from './game/TouchControls';
 import { UIManager } from './ui/UIManager';
 import type { SimulationState } from '@shared/types';
-import { SHOVE_COOLDOWN } from '@shared/simulation';
+import { HARPOON_COOLDOWN, SHOVE_COOLDOWN } from '@shared/simulation';
 
 const viewport = document.getElementById('viewport')!;
 const uiRoot = document.getElementById('ui-root')!;
 
 const engine = new GameEngine(viewport);
+// Start fetching the monster model right away so it is ready before the first match
+void MonsterAssets.load();
+void SerpentAssets.load();
+// Audio: the first gesture anywhere unlocks playback (mobile / autoplay rules) and warms the SFX cache
+const unlockAudio = () => {
+  SoundEngine.unlock();
+  SoundEngine.preload();
+};
+window.addEventListener('pointerdown', unlockAudio, { once: true });
+window.addEventListener('keydown', unlockAudio, { once: true });
 if (import.meta.env.DEV) (window as unknown as { __coco: unknown }).__coco = { engine };
 let localSession: LocalSession | null = null;
 let onlineSession: OnlineSession | null = null;
@@ -106,7 +118,8 @@ function hudUpdate(state: SimulationState, localId: string, scoreboardOpen: bool
     touchControls.updateStatus(
       local ? local.shoveCooldown / SHOVE_COOLDOWN : 0,
       state.mode !== 'coop',
-      !local || local.status === 'eliminated' || local.status === 'finished'
+      !local || local.status === 'eliminated' || local.status === 'finished',
+      local ? local.harpoonCooldown / HARPOON_COOLDOWN : 0
     );
   }
 }

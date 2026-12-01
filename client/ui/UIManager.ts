@@ -1,15 +1,27 @@
 import { MAP_SUMMARIES } from '@shared/maps';
-import { gustAt, SHOVE_COOLDOWN, ventPhaseAt } from '@shared/simulation';
+import {
+  getSerpent,
+  gustAt,
+  HARPOON_COOLDOWN,
+  PLAYER_MAX_HEALTH,
+  SERPENT_PROVOKE_RANGE,
+  SERPENT_PROVOKE_RANGE_UP,
+  SERPENT_WATER_RANGE,
+  SHOVE_COOLDOWN,
+  ventPhaseAt,
+} from '@shared/simulation';
 import type {
   BotDifficulty,
   GameMode,
   LobbyState,
   MapId,
   PlayerRanking,
+  PlayerState,
   SimulationState,
 } from '@shared/types';
 import type { CameraViewMode } from '../engine/CameraController';
 import { isTouchDevice } from '../game/TouchControls';
+import { SoundEngine } from '../audio/SoundEngine';
 
 /** Online play needs the WebSocket server; static builds hide it unless VITE_ENABLE_ONLINE=true. */
 const ONLINE_ENABLED = import.meta.env.DEV || import.meta.env.VITE_ENABLE_ONLINE === 'true';
@@ -119,7 +131,14 @@ export class UIManager {
     scoreboard?: HTMLElement;
     danger?: HTMLElement;
     dangerText?: HTMLElement;
+    health?: HTMLElement;
+    healthValue?: HTMLElement;
+    healthBar?: HTMLElement;
+    deepOne?: HTMLElement;
+    harpoonStatus?: HTMLElement;
+    harpoonMeter?: HTMLElement;
   } = {};
+  private lastHealth = 100;
 
   /** Phones / short landscape screens get a compact one-screen menu */
   private compact = false;
@@ -131,6 +150,14 @@ export class UIManager {
   ) {
     this.compact = this.isCompact();
     this.renderMenu();
+    // UI feedback: confirm chime on match-starting buttons, soft click on everything else
+    this.root.addEventListener('click', (e) => {
+      const btn = (e.target as Element | null)?.closest?.('button');
+      if (!btn) return;
+      const starts = ['btn-play-offline', 'btn-start-online', 'btn-play-again', 'btn-quick-play'];
+      if (starts.includes(btn.id)) SoundEngine.playUiSelect();
+      else SoundEngine.playUiClick();
+    });
     window.addEventListener('resize', () => {
       const c = this.isCompact();
       if (c === this.compact) return;
@@ -695,9 +722,16 @@ export class UIManager {
       <div class="danger-vignette" id="hud-danger"></div>
       <div class="hud-layer ${this.touchMode ? 'touch-hud' : ''}">
         <div class="hud-top">
-          <div class="hud-panel hud-mode">
-            <span class="k" id="hud-mode-k">Mode</span>
-            <span class="v" id="hud-mode">Loading…</span>
+          <div class="hud-left">
+            <div class="hud-panel hud-mode">
+              <span class="k" id="hud-mode-k">Mode</span>
+              <span class="v" id="hud-mode">Loading…</span>
+            </div>
+            <div class="hud-panel hud-health" id="hud-health">
+              <div class="row"><span>Health</span><b id="hud-health-v">100</b></div>
+              <div class="health-bar" id="hud-health-bar"><div></div></div>
+              <div class="deep-one" id="hud-deep-one"></div>
+            </div>
           </div>
           <div class="hud-panel hud-clock">
             <div class="hud-clock-row">
@@ -730,12 +764,14 @@ export class UIManager {
               <span><kbd>Space</kbd> Jump</span>
               <span><kbd>Shift</kbd> Sprint</span>
               <span><kbd>E</kbd> Shove</span>
+              <span><kbd>Q</kbd> Harpoon</span>
               <span><kbd>V</kbd> View</span>
               <span><kbd>Tab</kbd> Scores</span>
             </div>
             <div class="keys-tip">
               <span><i class="tip-red"></i>Red ring — monster strike, move or jump</span>
               <span><i class="tip-teal"></i>Glowing stones dive under</span>
+              <span><i class="tip-red"></i>Never wake what's below</span>
             </div>
           </div>`
           }
@@ -746,6 +782,10 @@ export class UIManager {
             <div class="hud-panel shove-meter">
               <div class="row"><span>Shove</span><b id="hud-shove">Ready</b></div>
               <div class="meter" id="hud-shove-meter"><div></div></div>
+            </div>
+            <div class="hud-panel shove-meter harpoon-meter">
+              <div class="row"><span>Harpoon</span><b id="hud-harpoon">Ready</b></div>
+              <div class="meter" id="hud-harpoon-meter"><div></div></div>
             </div>
             <button id="hud-cam" class="icon-btn cam-btn">${ICON_EYE}<span id="hud-cam-label">${this.cameraMode === 'first' ? '1st' : '3rd'}</span><kbd>V</kbd></button>
           </div>`
@@ -772,7 +812,14 @@ export class UIManager {
       scoreboard: q('#hud-scoreboard'),
       danger: q('#hud-danger'),
       dangerText: q('#hud-danger-text'),
+      health: q('#hud-health'),
+      healthValue: q('#hud-health-v'),
+      healthBar: q('#hud-health-bar'),
+      deepOne: q('#hud-deep-one'),
+      harpoonStatus: q('#hud-harpoon'),
+      harpoonMeter: q('#hud-harpoon-meter'),
     };
+    this.lastHealth = PLAYER_MAX_HEALTH;
     this.markers.clear();
     this.lastBannerHtml = '';
     this.lastAliveHtml = '';
@@ -787,6 +834,56 @@ export class UIManager {
     this.root.querySelector('#hud-exit')?.addEventListener('click', () => {
       this.handlers.onExitMatch();
     });
+  }
+
+  private updateHealthHud(state: SimulationState, local: PlayerState | undefined): void {
+    const els = this.hudEls;
+    if (!local) return;
+    const hp = Math.max(0, Math.round(local.health));
+    if (els.healthValue && els.healthValue.textContent !== String(hp)) els.healthValue.textContent = String(hp);
+    if (els.healthBar) {
+      const frac = local.health / PLAYER_MAX_HEALTH;
+      (els.healthBar.firstElementChild as HTMLElement).style.transform = `scaleX(${Math.max(0, Math.min(1, frac)).toFixed(3)})`;
+      els.healthBar.classList.toggle('low', frac <= 0.34);
+      els.healthBar.classList.toggle('mid', frac > 0.34 && frac <= 0.67);
+    }
+    if (els.health && local.health < this.lastHealth - 1) {
+      els.health.classList.remove('hurt');
+      void els.health.offsetWidth; // restart the flash
+      els.health.classList.add('hurt');
+    }
+    this.lastHealth = local.health;
+
+    // How close the Deep One is: a warning, never a map marker
+    if (els.deepOne) {
+      const s = getSerpent(state);
+      let label = '';
+      let cls = '';
+      if (s && local.status === 'alive') {
+        const d = Math.hypot(s.x - local.x, s.z - local.z);
+        const up = s.mode === 'rising' || s.mode === 'watching' || s.mode === 'sinking';
+        if (up && d < SERPENT_PROVOKE_RANGE_UP) {
+          label = 'It is up · do not throw';
+          cls = 'up';
+        } else if (d < SERPENT_PROVOKE_RANGE) {
+          label = d < SERPENT_WATER_RANGE ? 'Something below you' : 'Something is near';
+          cls = 'near';
+        }
+      }
+      if (els.deepOne.textContent !== label) els.deepOne.textContent = label;
+      els.deepOne.className = `deep-one ${cls}`;
+    }
+
+    if (els.harpoonStatus) {
+      const label = local.harpoonCooldown > 0 ? `${local.harpoonCooldown.toFixed(1)}s` : 'Ready';
+      const frac = 1 - local.harpoonCooldown / HARPOON_COOLDOWN;
+      if (els.harpoonStatus.textContent !== label) els.harpoonStatus.textContent = label;
+      els.harpoonStatus.classList.toggle('ready', label === 'Ready');
+      if (els.harpoonMeter) {
+        els.harpoonMeter.classList.toggle('ready', frac >= 1);
+        (els.harpoonMeter.firstElementChild as HTMLElement).style.transform = `scaleX(${Math.max(0, Math.min(1, frac)).toFixed(3)})`;
+      }
+    }
   }
 
   public updateHud(state: SimulationState, localId: string, scoreboardOpen: boolean, pointerLocked: boolean): void {
@@ -882,6 +979,8 @@ export class UIManager {
       }
     }
 
+    this.updateHealthHud(state, local);
+
     if (els.lockPrompt) {
       els.lockPrompt.style.display = pointerLocked ? 'none' : 'inline-flex';
     }
@@ -902,6 +1001,27 @@ export class UIManager {
       }
       let text = danger > 0 ? (locked ? 'Jump!' : 'Monster below — move') : '';
       let kind = '';
+      const serpent = getSerpent(state);
+      if (!text && local && local.status === 'alive' && serpent) {
+        if (serpent.mode === 'watching' && Math.hypot(serpent.x - local.x, serpent.z - local.z) < 16) {
+          text = serpent.targetPlayerId === localId ? "Don't move. It's looking at you." : 'It is watching';
+          kind = 'deep';
+        } else if (serpent.mode === 'rising' && serpent.targetPlayerId === localId) {
+          text = 'Something is coming up';
+          kind = 'deep';
+        }
+      }
+      if (
+        local &&
+        local.status === 'catching' &&
+        serpent &&
+        (serpent.mode === 'striking' || serpent.mode === 'devouring') &&
+        serpent.targetPlayerId === localId
+      ) {
+        text = 'It has you';
+        kind = 'deep';
+        danger = 1;
+      }
       if (!text && local && local.status === 'alive') {
         // Standing on a vent that's about to erupt
         if (local.grounded && local.standingSlabId) {
@@ -921,10 +1041,13 @@ export class UIManager {
           }
         }
       }
-      els.danger.style.opacity = kind ? '0' : danger.toFixed(2);
+      if (kind === 'deep') danger = Math.max(danger, 0.75);
+      els.danger.style.opacity = kind === 'wind' ? '0' : danger.toFixed(2);
+      els.danger.classList.toggle('deep', kind === 'deep');
       if (els.dangerText.textContent !== text) els.dangerText.textContent = text;
       els.dangerText.classList.toggle('locked', locked);
       els.dangerText.classList.toggle('wind', kind === 'wind');
+      els.dangerText.classList.toggle('deep', kind === 'deep');
     }
 
     if (els.bannerArea) {

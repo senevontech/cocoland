@@ -56,6 +56,8 @@ export interface PlayerInput {
   jump: boolean;
   sprint: boolean;
   shove: boolean;
+  /** Throw a harpoon at the nearest lake monster (optional: bots / old clients omit it) */
+  harpoon?: boolean;
 }
 
 export interface SlabDefinition {
@@ -135,7 +137,30 @@ export interface MonsterState {
   patrolRadiusZ: number;
   patrolSpeed: number;
   patrolPhase: number;
-  mode: 'patrol' | 'surging' | 'chomping' | 'returning' | 'stalking' | 'lunging';
+  /** 'angler' (default) = the regular lake monsters; 'serpent' = the Deep One */
+  kind?: 'angler' | 'serpent';
+  mode:
+    | 'patrol'
+    | 'surging'
+    | 'chomping'
+    | 'returning'
+    | 'stalking'
+    | 'lunging'
+    /** Angler hit by a harpoon: sinks and drifts, harmless for a while */
+    | 'stunned'
+    // --- Serpent only ---
+    /** Deep under the slabs, a vast shadow drifting after someone */
+    | 'lurking'
+    /** Hauling itself up beside a slab */
+    | 'rising'
+    /** Up out of the water, hands on a slab, staring */
+    | 'watching'
+    /** Withdrawing back under */
+    | 'sinking'
+    /** Provoked: an instant, unavoidable lunge */
+    | 'striking'
+    /** Dragging its prey under */
+    | 'devouring';
   targetPlayerId: string | null;
   actionTimer: number;
   jawOpen: number; // 0..1
@@ -146,6 +171,13 @@ export interface MonsterState {
   /** Total windup of the current stalk (for telegraph progress) */
   strikeWindup: number;
   strikeCooldown: number;
+  /** Serpent: slab edge point its hands grip while it is up (world space) */
+  gripX?: number;
+  gripY?: number;
+  gripZ?: number;
+  gripSlabId?: string | null;
+  /** Serpent: how far out of the water this surfacing brings it (0.35 = only the eyes, 1 = full rise) */
+  rise?: number;
 }
 
 export interface PlayerState {
@@ -180,6 +212,13 @@ export interface PlayerState {
   survivalTime: number;
   deaths: number;
   shovesLanded: number;
+  /** 0..PLAYER_MAX_HEALTH. Lake monsters chip at it; the serpent ignores it. */
+  health: number;
+  /** Seconds since the player last took damage (drives regen) */
+  sinceHurt: number;
+  /** Brief invulnerability after a hit */
+  hurtGrace: number;
+  harpoonCooldown: number;
   lastProcessedInputSeq: number;
 }
 
@@ -197,6 +236,14 @@ export type SimEventType =
   | 'monster_warn'
   | 'monster_strike'
   | 'monster_hit'
+  /** A lake monster bit a player in the water and spat them back out (health lost) */
+  | 'monster_bite'
+  | 'harpoon'
+  | 'serpent_rise'
+  | 'serpent_sink'
+  /** The serpent was provoked and lunges at playerId */
+  | 'serpent_strike'
+  | 'serpent_kill'
   | 'vent_warn'
   | 'vent_erupt'
   | 'gust_warn'
@@ -210,6 +257,10 @@ export interface SimEvent {
   slabId?: string;
   /** Gust direction (-1 = toward -X, +1 = toward +X) */
   dir?: number;
+  /** Harpoon end point / serpent strike origin */
+  tx?: number;
+  ty?: number;
+  tz?: number;
   x: number;
   y: number;
   z: number;

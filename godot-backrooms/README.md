@@ -7,7 +7,7 @@ something swims beneath the clear water.
 
 - **Engine:** Godot 4.7.2.
 - **Gameplay code:** Rust, using the godot-rust "gdext" crate `godot 0.5.6` (feature `api-4-7`).
-- **Assets:** none. All geometry, textures and shaders are generated at load time.
+- **Assets:** one model, `game/models/anglerfish.glb`, the animated monster (Quaternius, CC0; see `game/models/CREDITS.md`). Everything else (room, textures, shaders) is generated at load time.
 - **Same level as the web game.** The seeded course generator is a bit-for-bit
   port of `shared/maps.ts`. `cargo test` checks this against
   `rust/tests/poolrooms_web.json`, which is exported from the web game.
