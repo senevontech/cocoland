@@ -169,6 +169,66 @@ class TextureFactoryImpl {
     return set;
   }
 
+  /**
+   * Hand-modelled plasticine: near-white albedo (tinted by the material colour) with
+   * fingerprint whorls, soft thumb dents, sculpting-tool drags and fine grain in the relief.
+   */
+  getClaySet(): PBRTextureSet {
+    // Thumbprints: a few elliptical whorl patches scattered over the tile (wrapped)
+    const prints = Array.from({ length: 7 }, (_, i) => ({
+      x: hash2(i, 1, 901),
+      y: hash2(i, 2, 901),
+      r: 0.07 + hash2(i, 3, 901) * 0.06,
+      a: hash2(i, 4, 901) * Math.PI,
+      f: 150 + hash2(i, 5, 901) * 60,
+    }));
+    const dents = Array.from({ length: 10 }, (_, i) => ({
+      x: hash2(i, 6, 902),
+      y: hash2(i, 7, 902),
+      r: 0.06 + hash2(i, 8, 902) * 0.1,
+    }));
+    const wrapD = (a: number, b: number) => {
+      const d = Math.abs(a - b);
+      return Math.min(d, 1 - d);
+    };
+    return this.createFromPixels('clay-v1', 512, 1, 1, 2.2, (u, v) => {
+      let h = 0;
+      // Broad, uneven hand-pressed surface
+      h += (fbmTile(u, v, 3, 3, 211) - 0.5) * 0.9;
+      // Soft thumb dents
+      for (const d of dents) {
+        const dx = wrapD(u, d.x);
+        const dy = wrapD(v, d.y);
+        const r = Math.hypot(dx, dy) / d.r;
+        if (r < 1) h -= (1 - r * r) ** 2 * 0.55;
+      }
+      // Fingerprint ridges, fading out at the print's edge
+      for (const p of prints) {
+        let dx = u - p.x;
+        let dy = v - p.y;
+        dx -= Math.round(dx);
+        dy -= Math.round(dy);
+        const ca = Math.cos(p.a);
+        const sa = Math.sin(p.a);
+        const ex = (dx * ca - dy * sa) / p.r;
+        const ey = ((dx * sa + dy * ca) / p.r) * 1.35;
+        const rr = Math.hypot(ex, ey);
+        if (rr < 1) {
+          const warp = fbmTile(u, v, 24, 2, 307) * 2.2;
+          h += Math.sin(rr * p.f * p.r + warp) * 0.07 * (1 - rr) ** 0.7;
+        }
+      }
+      // Sculpting-tool drags: long faint parallel grooves
+      const drag = fbmTile(u * 0.25, v * 6, 4, 2, 419);
+      h -= Math.max(0, drag - 0.62) * 0.9;
+      // Fine grain / dust
+      h += (fbmTile(u, v, 64, 2, 523) - 0.5) * 0.08;
+
+      const shade = 236 + (fbmTile(u, v, 6, 3, 613) - 0.5) * 26 + h * 10;
+      return { r: shade, g: shade, b: shade, h, rough: 0.62 + (fbmTile(u, v, 12, 2, 701) - 0.5) * 0.18 - Math.max(0, -h) * 0.05 };
+    });
+  }
+
   getStoneSet(): PBRTextureSet {
     return this.createFromPixels('stone-v2', 256, 1, 1, 3.8, (u, v) => {
       const base = fbmTile(u, v, 5, 5, 17);
