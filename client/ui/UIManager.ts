@@ -121,11 +121,27 @@ export class UIManager {
     dangerText?: HTMLElement;
   } = {};
 
+  /** Phones / short landscape screens get a compact one-screen menu */
+  private compact = false;
+  private compactOnline = false;
+
   constructor(
     private readonly root: HTMLElement,
     private readonly handlers: UIHandlers
   ) {
+    this.compact = this.isCompact();
     this.renderMenu();
+    window.addEventListener('resize', () => {
+      const c = this.isCompact();
+      if (c === this.compact) return;
+      this.compact = c;
+      if (this.screen === 'menu') this.renderMenu();
+      else if (this.screen === 'lobby') this.renderLobby();
+    });
+  }
+
+  private isCompact(): boolean {
+    return this.touchMode || window.matchMedia('(max-height: 560px), (max-width: 760px)').matches;
   }
 
   public get currentScreen(): 'menu' | 'lobby' | 'hud' | 'results' {
@@ -260,6 +276,10 @@ export class UIManager {
   }
 
   private renderMenu(): void {
+    if (this.compact) {
+      this.renderCompactMenu();
+      return;
+    }
     const diffBars = (label: string) => {
       const level = DIFF_LEVEL[label];
       if (!level) return `<span>${this.esc(label)}</span><span>??</span>`;
@@ -377,6 +397,104 @@ export class UIManager {
     `;
 
     this.bindCommonMenuEvents();
+  }
+
+  /**
+   * One-screen phone menu: short labels, no descriptions, two columns, and the
+   * Start button pinned to the bottom so it is always inside the viewport.
+   */
+  private renderCompactMenu(): void {
+    const short: Record<string, string> = {
+      race_survival: 'Race',
+      respawn_rush: 'Rush',
+      last_survivor: 'Survivor',
+      coop: 'Co-op',
+    };
+    const dots = (label: string) => {
+      const level = DIFF_LEVEL[label] ?? 0;
+      return `<span class="cdots d${level}">${[1, 2, 3, 4].map((i) => `<i class="${i <= level ? 'on' : ''}"></i>`).join('')}</span>`;
+    };
+    const modeDesc = MODE_INFO.find((m) => m.id === this.selectedMode)?.desc ?? '';
+
+    const online = ONLINE_ENABLED && this.compactOnline;
+    this.root.innerHTML = `
+      <div class="screen compact-screen interactive">
+        <div class="csheet">
+          <header class="chead">
+            <h1 class="cmark">CocoLand <em>/ Crossing</em></h1>
+            <div class="head-actions">
+              <button id="btn-quality" class="toggle ${this.highQuality ? 'on' : ''}"><i class="dot"></i>GFX</button>
+              <button id="btn-mute" class="toggle ${this.muted ? '' : 'on'}"><i class="dot"></i>SND</button>
+            </div>
+          </header>
+
+          ${
+            online
+              ? `
+          <div class="cbody cbody-online">
+            <button id="btn-quick-play" class="btn btn-amber">Quick play</button>
+            <button id="btn-create-private" class="btn">Private room</button>
+            <div class="join-group">
+              <input id="inp-join-code" type="text" maxlength="6" placeholder="CODE" value="${this.esc(this.joinCodeInput)}" />
+              <button id="btn-join-room" class="btn">Join</button>
+            </div>
+          </div>`
+              : `
+          <div class="cbody">
+            <div class="ccol">
+              <div class="crow">
+                <input id="inp-name" type="text" maxlength="16" value="${this.esc(this.playerName)}" aria-label="Name" />
+              </div>
+              <div class="swatch-row cswatches">
+                ${AVATAR_COLORS.map(
+                  (c) => `<button class="swatch ${c === this.playerColor ? 'active' : ''}" data-color="${c}" style="background:${c}" aria-label="Color ${c}"></button>`
+                ).join('')}
+              </div>
+              <div class="segmented cseg">
+                ${MODE_INFO.map((m) => `<button class="seg mode-pill ${m.id === this.selectedMode ? 'active' : ''}" data-mode="${m.id}">${short[m.id]}</button>`).join('')}
+              </div>
+              <div class="chint">${this.esc(modeDesc)}</div>
+              <div class="cbots">
+                <div class="segmented cseg">
+                  ${[1, 2, 4, 7].map((n) => `<button class="seg mono ${n === this.botCount ? 'active' : ''}" data-bots="${n}">${n}</button>`).join('')}
+                </div>
+                <div class="segmented cseg">
+                  ${(['easy', 'normal', 'hard'] as BotDifficulty[])
+                    .map((d) => `<button class="seg ${d === this.botDifficulty ? 'active' : ''}" data-diff="${d}">${d[0].toUpperCase()}</button>`)
+                    .join('')}
+                </div>
+              </div>
+            </div>
+            <div class="ccol cmaps">
+              ${MAP_SUMMARIES.map(
+                (m) => `<button class="cmap map-tile ${m.id === this.selectedMap ? 'active' : ''}" data-map="${m.id}"><span>${m.name.replace('The ', '')}</span>${dots(m.difficulty)}</button>`
+              ).join('')}
+            </div>
+          </div>`
+          }
+
+          <footer class="cfoot">
+            ${
+              online
+                ? `<button id="btn-compact-back" class="btn">Back</button>`
+                : `<button id="btn-play-offline" class="btn btn-primary btn-lg">Start <span class="arrow">→</span></button>
+                   ${ONLINE_ENABLED ? `<button id="btn-compact-online" class="btn">Online</button>` : ''}`
+            }
+          </footer>
+          ${this.errorMessage ? `<div class="error-toast cerror">${this.esc(this.errorMessage)}</div>` : ''}
+        </div>
+      </div>
+    `;
+
+    this.bindCommonMenuEvents();
+    this.root.querySelector('#btn-compact-online')?.addEventListener('click', () => {
+      this.compactOnline = true;
+      this.renderMenu();
+    });
+    this.root.querySelector('#btn-compact-back')?.addEventListener('click', () => {
+      this.compactOnline = false;
+      this.renderMenu();
+    });
   }
 
   private bindCommonMenuEvents(): void {

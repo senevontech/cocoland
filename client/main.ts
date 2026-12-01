@@ -54,11 +54,18 @@ function enterMobileFullscreen(): void {
 }
 
 /**
- * Landscape is mandatory on touch devices. In portrait a full-screen overlay
- * blocks the game and offline matches pause until the device is rotated back.
+ * Phone-sized screens play in landscape only. A touch device in portrait, or any
+ * portrait viewport up to 900px wide (phones, device emulation), gets a full-screen
+ * overlay that blocks the menu and the game. Offline matches pause until rotated back.
  */
+const PHONE_PORTRAIT = '(orientation: portrait) and (max-width: 900px)';
+
+export function isOrientationBlocked(): boolean {
+  const portrait = window.matchMedia('(orientation: portrait)').matches;
+  return portrait && (touchMode || window.matchMedia(PHONE_PORTRAIT).matches);
+}
+
 function setupOrientationGuard(): void {
-  if (!touchMode) return;
   const overlay = document.createElement('div');
   overlay.className = 'rotate-lock';
   overlay.innerHTML = `
@@ -78,18 +85,18 @@ function setupOrientationGuard(): void {
 
   const portrait = window.matchMedia('(orientation: portrait)');
   const apply = () => {
-    const isPortrait = portrait.matches;
-    document.body.classList.toggle('is-portrait', isPortrait);
-    localSession?.setPaused(isPortrait);
-    if (isPortrait) touchControls?.releaseAll();
-    else lockLandscape();
+    const blocked = isOrientationBlocked();
+    document.body.classList.toggle('is-portrait', blocked);
+    localSession?.setPaused(blocked);
+    if (blocked) touchControls?.releaseAll();
+    else if (touchMode) lockLandscape();
   };
   portrait.addEventListener('change', apply);
   window.addEventListener('resize', apply);
   apply();
 
   // First tap anywhere: fullscreen + landscape lock (where the browser allows it)
-  window.addEventListener('touchend', () => enterMobileFullscreen(), { once: true, passive: true });
+  if (touchMode) window.addEventListener('touchend', () => enterMobileFullscreen(), { once: true, passive: true });
 }
 
 function hudUpdate(state: SimulationState, localId: string, scoreboardOpen: boolean): void {
@@ -139,6 +146,7 @@ function stopActiveMatches(): void {
 
 const ui = new UIManager(uiRoot, {
   onStartOffline: (opts) => {
+    if (isOrientationBlocked()) return;
     SoundEngine.unlock();
     enterMobileFullscreen();
     stopActiveMatches();
@@ -273,8 +281,8 @@ if (touchMode) {
   touchControls = new TouchControls(engine.cameraController, () => {
     ui.setCameraMode(engine.cameraController.toggleViewMode());
   });
-  setupOrientationGuard();
 }
+setupOrientationGuard();
 
 async function ensureOnlineConnected(): Promise<OnlineSession> {
   if (!onlineSession) {

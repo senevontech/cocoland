@@ -1418,3 +1418,144 @@ body {
   55%, 85% { transform: rotate(-90deg); }
   100% { transform: rotate(0deg); }
 }
+
+/* --------------------------------------------------------------------------
+   Compact phone menu (landscape): one screen, Start always visible
+   -------------------------------------------------------------------------- */
+
+.compact-screen {
+  padding: calc(6px + env(safe-area-inset-top)) calc(8px + env(safe-area-inset-right)) calc(6px + env(safe-area-inset-bottom)) calc(8px + env(safe-area-inset-left));
+  overflow: hidden;
+}
+
+.csheet {
+  width: min(760px, 100%);
+  height: 100%;
+  max-height: 100%;
+  display: flex;
+  flex-direction: column;
+  background: var(--surface);
+  backdrop-filter: var(--blur);
+  -webkit-backdrop-filter: var(--blur);
+  border: 1px solid var(--line);
+  border-radius: var(--r-lg);
+  overflow: hidden;
+}
+
+.chead {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--line);
+}
+.cmark {
+  margin: 0;
+  font-size: 1.05rem;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  white-space: nowrap;
+}
+.cmark em { font-style: normal; font-weight: 300; color: var(--text-2); }
+.chead .toggle { height: 26px; }
+
+.cbody {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.05fr);
+  gap: 10px;
+  padding: 10px 12px;
+  overflow-x: hidden;
+}
+.ccol { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+
+.crow input[type='text'] { height: 34px; font-size: 0.86rem; }
+.cswatches { gap: 5px; }
+.cswatches .swatch { width: 22px; height: 22px; }
+
+.cseg { display: flex; width: 100%; }
+.cseg .seg { flex: 1; min-width: 0; height: 32px; padding: 0 6px; font-size: 0.74rem; }
+.cbots { display: grid; grid-template-columns: 1.3fr 1fr; gap: 6px; }
+
+.chint {
+  font-size: 0.68rem;
+  line-height: 1.3;
+  color: var(--text-3);
+  min-height: 1.3em;
+}
+
+.cmaps {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 1px;
+  align-self: start;
+  align-content: start;
+  background: var(--line);
+  border: 1px solid var(--line);
+}
+.cmap {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  height: 34px;
+  padding: 0 8px;
+  border: 0;
+  background: rgba(8, 11, 14, 0.92);
+  font-size: 0.72rem;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+.cmap span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cmap.active { background: #0f1a18; box-shadow: inset 0 0 0 1px var(--accent); color: var(--accent); }
+.cdots { display: inline-flex; gap: 2px; flex: none; }
+.cdots i { width: 5px; height: 5px; background: var(--line-2); }
+.cdots i.on { background: var(--text-2); }
+.cmap.active .cdots i.on { background: var(--accent); }
+.cdots.d4 i.on { background: var(--danger) !important; }
+
+.cbody-online { grid-template-columns: 1fr 1fr; align-content: center; }
+.cbody-online .join-group { grid-column: 1 / -1; }
+
+.cfoot {
+  flex: none;
+  display: flex;
+  gap: 8px;
+  padding: 8px 12px calc(8px + env(safe-area-inset-bottom));
+  border-top: 1px solid var(--line);
+}
+.cfoot .btn-primary { flex: 1; height: 44px; }
+.cfoot .btn { min-height: 44px; }
+.cerror { margin: 0 12px 8px; }
+
+/* Very short screens (small phones in landscape) */
+@media (max-height: 340px) {
+  .chint { display: none; }
+  .cmap { height: 30px; }
+  .cseg .seg { height: 28px; }
+}
+
+/* Narrow landscape-less fallback (desktop window squeezed thin): stack */
+@media (max-width: 520px) {
+  .cbody { grid-template-columns: 1fr; }
+}
+
+/* Portrait block applies to any phone-sized portrait screen, touch or not */
+@media (orientation: portrait) and (max-width: 900px) {
+  .rotate-lock { display: flex; }
+}
+
+/* Desktop menu: keep the Start footer pinned inside the scrolling sheet */
+.sheet > .sheet-foot {
+  position: sticky;
+  bottom: 0;
+  z-index: 2;
+  background: var(--surface-strong);
+  backdrop-filter: var(--blur);
+  -webkit-backdrop-filter: var(--blur);
+}
