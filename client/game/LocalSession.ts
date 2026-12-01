@@ -48,6 +48,7 @@ export class LocalSession {
   private readonly inputs = new InputCollector();
   private detachInputs: (() => void) | null = null;
   private rafId = 0;
+  private paused = false;
   private lastTime = 0;
   private accumulator = 0;
   private endedEmitted = false;
@@ -92,6 +93,11 @@ export class LocalSession {
       this.rafId = requestAnimationFrame(tick);
       const frameDt = Math.min(0.1, (now - this.lastTime) / 1000);
       this.lastTime = now;
+      // Paused (e.g. phone rotated to portrait): freeze the simulation, keep nothing queued
+      if (this.paused) {
+        this.accumulator = 0;
+        return;
+      }
       this.accumulator += frameDt;
 
       const collectedEvents = [];
@@ -135,7 +141,8 @@ export class LocalSession {
         this.sim.monsters,
         this.sim.startShoreSubmerged,
         collectedEvents,
-        frameDt
+        frameDt,
+        this.sim.elapsed
       );
 
       this.callbacks.onHudUpdate(this.sim, this.localId, this.inputs.scoreboardVisible);
@@ -153,6 +160,12 @@ export class LocalSession {
     };
 
     this.rafId = requestAnimationFrame(tick);
+  }
+
+  /** Freeze / resume the offline simulation (time does not advance while paused). */
+  public setPaused(paused: boolean): void {
+    this.paused = paused;
+    this.lastTime = performance.now();
   }
 
   public stop(): void {

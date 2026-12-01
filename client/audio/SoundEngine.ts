@@ -219,6 +219,72 @@ class SoundEngineImpl {
       osc.stop(now + i * 0.11 + 0.44);
     });
   }
+
+  /** Filtered noise burst helper. */
+  private noiseBurst(duration: number, type: BiquadFilterType, freqFrom: number, freqTo: number, peak: number, attack = 0.01): void {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    const len = Math.floor(ctx.sampleRate * duration);
+    const buf = ctx.createBuffer(1, len, ctx.sampleRate);
+    const data = buf.getChannelData(0);
+    let brown = 0;
+    for (let i = 0; i < len; i++) {
+      brown = (brown + (Math.random() * 2 - 1) * 0.08) * 0.985;
+      data[i] = brown * 6;
+    }
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    const filter = ctx.createBiquadFilter();
+    filter.type = type;
+    filter.frequency.setValueAtTime(freqFrom, now);
+    filter.frequency.exponentialRampToValueAtTime(freqTo, now + duration);
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(0.0001, now);
+    gain.gain.exponentialRampToValueAtTime(peak, now + attack);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + duration);
+    src.connect(filter).connect(gain).connect(ctx.destination);
+    src.start(now);
+  }
+
+  /** Rolling thunder after a lightning flash. */
+  public playThunder(): void {
+    this.noiseBurst(2.6, 'lowpass', 520, 60, 0.55, 0.06);
+  }
+
+  /** Rising wind howl when a storm gust is coming / blowing. */
+  public playGust(): void {
+    this.noiseBurst(2.2, 'bandpass', 300, 900, 0.22, 0.6);
+  }
+
+  /** Deep magma rumble + hiss as a vent erupts. */
+  public playVent(): void {
+    this.noiseBurst(0.9, 'lowpass', 900, 120, 0.4, 0.02);
+    this.noiseBurst(0.6, 'highpass', 2500, 1200, 0.12, 0.05);
+  }
+
+  /** Bubbling warning from a vent about to blow. */
+  public playVentWarn(): void {
+    this.noiseBurst(0.7, 'bandpass', 180, 420, 0.12, 0.2);
+  }
+
+  /** Fluorescent ballast clunk + hum dropout (Poolrooms blackout). */
+  public playPowerDown(): void {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'square';
+    osc.frequency.setValueAtTime(120, now);
+    osc.frequency.exponentialRampToValueAtTime(30, now + 0.7);
+    gain.gain.setValueAtTime(0.05, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.75);
+    osc.connect(gain).connect(ctx.destination);
+    osc.start(now);
+    osc.stop(now + 0.8);
+    this.noiseBurst(0.15, 'highpass', 3000, 2000, 0.15);
+  }
 }
 
 export const SoundEngine = new SoundEngineImpl();

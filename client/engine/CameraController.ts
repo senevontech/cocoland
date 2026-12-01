@@ -9,6 +9,8 @@ export class CameraController {
   public yaw = 0; // 0 looks toward +Z (Finish Shore)
   public pitch = -0.18;
   public pointerLocked = false;
+  /** Indoor maps keep the camera under the ceiling */
+  public ceilingY = Infinity;
 
   private shakeIntensity = 0;
   private spectatorIndex = 0;
@@ -115,6 +117,7 @@ export class CameraController {
     }
 
     this.camera.position.copy(this.currentPos);
+    if (this.camera.position.y > this.ceilingY - 0.6) this.camera.position.y = this.ceilingY - 0.6;
 
     if (this.shakeIntensity > 0.005) {
       this.camera.position.x += (Math.random() - 0.5) * this.shakeIntensity;

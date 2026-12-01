@@ -1,6 +1,44 @@
 export type GameMode = 'race_survival' | 'respawn_rush' | 'last_survivor' | 'coop';
 
-export type MapId = 'emerald_lagoon' | 'sunken_ruins' | 'monster_rapids' | 'procedural';
+export type MapId =
+  | 'emerald_lagoon'
+  | 'sunken_ruins'
+  | 'monster_rapids'
+  | 'storm_reach'
+  | 'magma_caldera'
+  | 'frostbite_fjord'
+  | 'poolrooms'
+  | 'procedural';
+
+/** Visual + atmosphere preset the client renders a map with. */
+export type MapTheme = 'tropical' | 'ruins' | 'rapids' | 'storm' | 'volcanic' | 'frozen' | 'poolrooms';
+
+export type SlabStyle =
+  | 'stone'
+  | 'wood'
+  | 'sandbar'
+  | 'ruin'
+  | 'tide'
+  /** Slippery: almost no grip, momentum carries you */
+  | 'ice'
+  /** Erupting lava vent: periodically launches whoever stands on it */
+  | 'vent'
+  /** Wet pool tile: a little slippery */
+  | 'tile'
+  /** Inflatable pool float (moving) */
+  | 'float';
+
+/** Storm gusts: a telegraphed sideways wind that shoves everyone. Deterministic from elapsed time. */
+export interface GustConfig {
+  /** Seconds between gust starts */
+  period: number;
+  /** Lateral acceleration (m/s^2) while the gust blows */
+  strength: number;
+  /** How long a gust blows */
+  duration: number;
+  /** Telegraph time before it blows */
+  warning: number;
+}
 
 export type BotDifficulty = 'easy' | 'normal' | 'hard';
 
@@ -38,8 +76,11 @@ export interface SlabDefinition {
   movePhase?: number;
   /** Checkpoint index (1..N) for 'checkpoint' slabs */
   checkpointIndex?: number;
-  /** Visual material hint */
-  style?: 'stone' | 'wood' | 'sandbar' | 'ruin' | 'tide';
+  /** Visual material hint (some styles carry gameplay: ice, vent, tile) */
+  style?: SlabStyle;
+  /** Vent cycle length (s) and phase offset (s) for style 'vent' */
+  ventPeriod?: number;
+  ventPhase?: number;
 }
 
 export interface MapDefinition {
@@ -58,6 +99,12 @@ export interface MapDefinition {
   strikeInterval: number;
   /** Telegraph time (seconds) a monster stalks before breaching */
   strikeWindup: number;
+  /** Rendering preset (defaults to tropical) */
+  theme?: MapTheme;
+  /** Optional storm wind gusts */
+  gust?: GustConfig;
+  /** Indoor maps clamp the camera under this ceiling height */
+  ceilingY?: number;
 }
 
 export interface SlabRuntimeState {
@@ -149,7 +196,11 @@ export type SimEventType =
   | 'slab_sink'
   | 'monster_warn'
   | 'monster_strike'
-  | 'monster_hit';
+  | 'monster_hit'
+  | 'vent_warn'
+  | 'vent_erupt'
+  | 'gust_warn'
+  | 'gust';
 
 export interface SimEvent {
   type: SimEventType;
@@ -157,6 +208,8 @@ export interface SimEvent {
   targetId?: string;
   monsterId?: string;
   slabId?: string;
+  /** Gust direction (-1 = toward -X, +1 = toward +X) */
+  dir?: number;
   x: number;
   y: number;
   z: number;
@@ -289,7 +342,8 @@ export type ServerMessage =
       waveTimer: number;
       startShoreSubmerged: boolean;
       players: PlayerState[];
-      slabs: SlabRuntimeState[];
+      /** Only slabs that are moving or changed recently; `i` indexes map.slabs */
+      slabs: Array<SlabRuntimeState & { i: number }>;
       monsters: MonsterState[];
       events: SimEvent[];
     }

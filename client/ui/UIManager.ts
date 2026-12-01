@@ -1,4 +1,5 @@
 import { MAP_SUMMARIES } from '@shared/maps';
+import { gustAt, SHOVE_COOLDOWN, ventPhaseAt } from '@shared/simulation';
 import type {
   BotDifficulty,
   GameMode,
@@ -29,6 +30,14 @@ export const MODE_INFO: Array<{ id: GameMode; name: string; desc: string }> = [
   { id: 'last_survivor', name: 'Last Survivor', desc: 'Slabs sink in waves as monsters speed up. Outlast all!' },
   { id: 'coop', name: 'Co-op Crossing', desc: 'Cross together! Checkpoints revive downed teammates.' },
 ];
+
+const DIFF_LEVEL: Record<string, number> = { Easy: 1, Challenging: 2, Expert: 3, Brutal: 4, Nightmare: 4 };
+
+const svg = (body: string) =>
+  `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="square" stroke-linejoin="miter">${body}</svg>`;
+const ICON_CLOSE = svg('<path d="M6 6l12 12M18 6L6 18"/>');
+const ICON_MOUSE = svg('<rect x="7" y="3" width="10" height="18" rx="5"/><path d="M12 7v4"/>');
+const ICON_EYE = svg('<path d="M2 12s3.6-6 10-6 10 6 10 6-3.6 6-10 6S2 12 2 12z"/><circle cx="12" cy="12" r="2.6"/>');
 
 export interface UIHandlers {
   onStartOffline: (opts: {
@@ -90,9 +99,17 @@ export class UIManager {
   private highQuality = !this.touchMode;
   private cameraMode: CameraViewMode = 'third';
 
+  private readonly markers = new Map<string, HTMLDivElement>();
+  private lastBannerHtml = '';
+  private lastAliveHtml = '';
+
   private hudEls: {
     timer?: HTMLElement;
+    modeKey?: HTMLElement;
     modeInfo?: HTMLElement;
+    progressFill?: HTMLElement;
+    shoveMeter?: HTMLElement;
+    camLabel?: HTMLElement;
     alive?: HTMLElement;
     progressTrack?: HTMLElement;
     bannerArea?: HTMLElement;
@@ -123,8 +140,8 @@ export class UIManager {
 
   public setCameraMode(mode: CameraViewMode): void {
     this.cameraMode = mode;
-    if (this.hudEls.camBadge) {
-      this.hudEls.camBadge.textContent = mode === 'first' ? '1st Person [V]' : '3rd Person [V]';
+    if (this.hudEls.camLabel) {
+      this.hudEls.camLabel.textContent = mode === 'first' ? '1st' : '3rd';
     }
   }
 
@@ -163,51 +180,54 @@ export class UIManager {
   ): void {
     this.screen = 'results';
     const winner = rankings.find((r) => r.id === winnerId);
+    const localId = this.localPlayerIdForResults(rankings);
+    const localWon = !!winner && winner.id === localId;
     const headline =
       coopSuccess !== null
         ? coopSuccess
-          ? 'CO-OP VICTORY!'
-          : 'CO-OP DEFEAT'
+          ? 'Crossed together'
+          : 'Lost to the lake'
         : winner
-          ? `${winner.name} Wins!`
-          : 'Match Complete';
+          ? `${winner.name} wins`
+          : 'Match complete';
+    const tone = coopSuccess === false ? 'loss' : coopSuccess === true || localWon ? 'win' : '';
 
     this.root.innerHTML = `
-      <div class="screen-center interactive">
-        <div class="panel" style="max-width:680px;">
-          <div class="title-row">
+      <div class="screen interactive">
+        <div class="sheet sheet-narrow">
+          <header class="sheet-head result-head ${tone}">
             <div>
-              <h1 class="brand-title">${this.esc(headline)}</h1>
-              <p class="brand-sub">${this.esc(reason)}</p>
+              <div class="eyebrow">${coopSuccess !== null ? 'Co-op result' : 'Final standings'}</div>
+              <h1 class="wordmark">${this.esc(headline)}</h1>
+              <p class="sub">${this.esc(reason)}</p>
             </div>
-          </div>
+          </header>
 
-          <div class="card" style="margin-bottom:18px;">
+          <div class="table-wrap">
             <table class="score-table">
               <thead>
                 <tr>
                   <th>#</th>
                   <th>Explorer</th>
                   <th>Status</th>
-                  <th>Progress</th>
-                  <th>Time / Survival</th>
-                  <th>Catches</th>
+                  <th class="num">Progress</th>
+                  <th class="num">Time</th>
+                  <th class="num">Catches</th>
                 </tr>
               </thead>
               <tbody>
                 ${rankings
                   .map(
                     (r) => `
-                  <tr>
-                    <td><strong>${r.rank}</strong></td>
+                  <tr class="${r.rank === 1 ? 'first' : ''} ${r.id === localId ? 'me' : ''}">
+                    <td class="rank">${String(r.rank).padStart(2, '0')}</td>
                     <td>
-                      <span class="roster-dot" style="background:${r.color}"></span>
-                      ${this.esc(r.name)} ${r.isBot ? '<small style="color:#94a3b8">(BOT)</small>' : ''}
+                      <span class="swatch-bar" style="background:${r.color}"></span>${this.esc(r.name)}${r.isBot ? '<span class="bot">BOT</span>' : ''}
                     </td>
-                    <td>${this.formatStatus(r.status)}</td>
-                    <td>${r.progressPct}%</td>
-                    <td>${r.finishTime !== null ? r.finishTime.toFixed(2) + 's' : r.survivalTime.toFixed(1) + 's'}</td>
-                    <td>${r.deaths}</td>
+                    <td>${this.statusTag(r.status)}</td>
+                    <td class="num">${r.progressPct}%</td>
+                    <td class="num">${r.finishTime !== null ? r.finishTime.toFixed(2) + 's' : r.survivalTime.toFixed(1) + 's'}</td>
+                    <td class="num">${r.deaths}</td>
                   </tr>
                 `
                   )
@@ -216,10 +236,10 @@ export class UIManager {
             </table>
           </div>
 
-          <div class="btn-row">
-            <button id="btn-play-again" class="btn btn-primary">${isOnline ? 'Return to Lobby' : 'Play Again'}</button>
-            <button id="btn-back-menu" class="btn">Main Menu</button>
-          </div>
+          <footer class="sheet-foot" style="grid-template-columns: 1fr auto;">
+            <button id="btn-play-again" class="btn btn-primary btn-lg">${isOnline ? 'Return to lobby' : 'Play again'} <span class="arrow">→</span></button>
+            <button id="btn-back-menu" class="btn btn-lg">Menu</button>
+          </footer>
         </div>
       </div>
     `;
@@ -232,107 +252,126 @@ export class UIManager {
     });
   }
 
-  private renderMenu(): void {
-    this.root.innerHTML = `
-      <div class="screen-center interactive">
-        <div class="panel">
-          <div class="title-row">
-            <div>
-              <h1 class="brand-title">CocoLand: Lake Crossing</h1>
-              <p class="brand-sub">Leap across safe slabs. Touching water immediately summons the lake monsters.</p>
-            </div>
-            <div class="icon-actions">
-              <button id="btn-quality" class="btn btn-sm">Graphics: ${this.highQuality ? 'High' : 'Balanced'}</button>
-              <button id="btn-mute" class="btn btn-sm">${this.muted ? 'Audio: Off' : 'Audio: On'}</button>
-            </div>
-          </div>
+  /** Rankings don't carry a "local" flag; the only human in an offline match is the local player. */
+  private localPlayerIdForResults(rankings: PlayerRanking[]): string | null {
+    const humans = rankings.filter((r) => !r.isBot);
+    if (humans.length === 1) return humans[0].id;
+    return this.localPlayerId;
+  }
 
-          <div class="card" style="margin-bottom:16px;">
-            <div class="grid-2">
-              <div class="field" style="margin-bottom:0;">
-                <label>Explorer Name</label>
-                <input id="inp-name" type="text" maxlength="16" value="${this.esc(this.playerName)}" />
-              </div>
-              <div class="field" style="margin-bottom:0;">
-                <label>Avatar Color</label>
-                <div class="swatch-row">
-                  ${AVATAR_COLORS.map(
-                    (c) => `<button class="swatch ${c === this.playerColor ? 'active' : ''}" data-color="${c}" style="background:${c}"></button>`
-                  ).join('')}
+  private renderMenu(): void {
+    const diffBars = (label: string) => {
+      const level = DIFF_LEVEL[label];
+      if (!level) return `<span>${this.esc(label)}</span><span>??</span>`;
+      return `<span>${this.esc(label)}</span><span class="diff-bars d${level}">${[1, 2, 3, 4]
+        .map((i) => `<i class="${i <= level ? 'on' : ''}"></i>`)
+        .join('')}</span>`;
+    };
+
+    this.root.innerHTML = `
+      <div class="screen interactive">
+        <div class="sheet">
+          <header class="sheet-head">
+            <div>
+              <div class="eyebrow">3D Multiplayer · Lake Crossing</div>
+              <h1 class="wordmark">CocoLand <em>/ Crossing</em></h1>
+              <p class="sub">Leap slab to slab. Touch the water and the lake monsters come for you.</p>
+            </div>
+            <div class="head-actions">
+              <button id="btn-quality" class="toggle ${this.highQuality ? 'on' : ''}"><i class="dot"></i>GFX ${this.highQuality ? 'High' : 'Lite'}</button>
+              <button id="btn-mute" class="toggle ${this.muted ? '' : 'on'}"><i class="dot"></i>Audio ${this.muted ? 'Off' : 'On'}</button>
+            </div>
+          </header>
+
+          <div class="sheet-body">
+            <section class="section">
+              <div class="section-label"><b>00</b>Explorer</div>
+              <div class="inline-fields">
+                <div>
+                  <label class="field-label" for="inp-name">Name</label>
+                  <input id="inp-name" type="text" maxlength="16" value="${this.esc(this.playerName)}" />
+                </div>
+                <div>
+                  <span class="field-label">Color</span>
+                  <div class="swatch-row">
+                    ${AVATAR_COLORS.map(
+                      (c) => `<button class="swatch ${c === this.playerColor ? 'active' : ''}" data-color="${c}" style="background:${c}" aria-label="Color ${c}"></button>`
+                    ).join('')}
+                  </div>
                 </div>
               </div>
-            </div>
-          </div>
+            </section>
 
-          <div class="grid-2" style="margin-bottom:16px;">
-            <div class="card">
-              <h3>1. Select Game Mode</h3>
-              <div class="mode-pills">
+            <section class="section">
+              <div class="section-label"><b>01</b>Mode</div>
+              <div class="tile-grid">
                 ${MODE_INFO.map(
                   (m) => `
-                  <button class="mode-pill ${m.id === this.selectedMode ? 'active' : ''}" data-mode="${m.id}">
-                    <strong>${m.name}</strong>
-                    <span>${m.desc}</span>
-                  </button>
-                `
+                  <button class="tile mode-pill ${m.id === this.selectedMode ? 'active' : ''}" data-mode="${m.id}">
+                    <span class="tile-title">${m.name}</span>
+                    <span class="tile-desc">${m.desc}</span>
+                  </button>`
                 ).join('')}
               </div>
-            </div>
+            </section>
 
-            <div class="card">
-              <h3>2. Select Lake Course & Bots</h3>
-              <div class="field">
-                <label>Lake Map</label>
-                <select id="sel-map">
-                  ${MAP_SUMMARIES.map(
-                    (m) => `<option value="${m.id}" ${m.id === this.selectedMap ? 'selected' : ''}>${m.name} (${m.difficulty})</option>`
-                  ).join('')}
-                </select>
+            <section class="section">
+              <div class="section-label"><b>02</b>Course</div>
+              <div class="tile-grid cols-4">
+                ${MAP_SUMMARIES.map(
+                  (m) => `
+                  <button class="tile map-tile ${m.id === this.selectedMap ? 'active' : ''}" data-map="${m.id}" title="${this.esc(m.description)}">
+                    <span class="tile-title">${m.name}</span>
+                    <span class="tile-meta">${diffBars(m.difficulty)}</span>
+                  </button>`
+                ).join('')}
               </div>
-              <div class="grid-2">
-                <div class="field" style="margin-bottom:0;">
-                  <label>AI Bots (${this.botCount})</label>
-                  <select id="sel-bot-count">
-                    ${[1, 2, 3, 4, 5, 6, 7].map((n) => `<option value="${n}" ${n === this.botCount ? 'selected' : ''}>${n} Bots</option>`).join('')}
-                  </select>
+            </section>
+
+            <section class="section">
+              <div class="section-label"><b>03</b>Opponents</div>
+              <div class="opponents">
+                <div>
+                  <span class="field-label">AI Bots</span>
+                  <div class="segmented">
+                    ${[1, 2, 3, 4, 5, 6, 7]
+                      .map((n) => `<button class="seg mono ${n === this.botCount ? 'active' : ''}" data-bots="${n}">${n}</button>`)
+                      .join('')}
+                  </div>
                 </div>
-                <div class="field" style="margin-bottom:0;">
-                  <label>Bot Skill</label>
-                  <select id="sel-bot-diff">
-                    <option value="easy" ${this.botDifficulty === 'easy' ? 'selected' : ''}>Easy</option>
-                    <option value="normal" ${this.botDifficulty === 'normal' ? 'selected' : ''}>Normal</option>
-                    <option value="hard" ${this.botDifficulty === 'hard' ? 'selected' : ''}>Hard</option>
-                  </select>
+                <div>
+                  <span class="field-label">Skill</span>
+                  <div class="segmented">
+                    ${(['easy', 'normal', 'hard'] as BotDifficulty[])
+                      .map(
+                        (d) =>
+                          `<button class="seg ${d === this.botDifficulty ? 'active' : ''}" data-diff="${d}">${d[0].toUpperCase() + d.slice(1)}</button>`
+                      )
+                      .join('')}
+                  </div>
                 </div>
               </div>
-            </div>
+            </section>
           </div>
 
-          <div class="${ONLINE_ENABLED ? 'grid-2' : ''}">
-            <div class="card">
-              <h3>Offline Multiplayer (vs AI Bots)</h3>
-              <p style="margin:0 0 12px; font-size:0.86rem; color:#cbd5e1;">
-                Instant solo match against AI contenders. Switch 1st/3rd person anytime with <strong>V</strong>.
-              </p>
-              <button id="btn-play-offline" class="btn btn-primary" style="width:100%;">Start Offline Match</button>
-            </div>
-
-            ${ONLINE_ENABLED ? `
-            <div class="card">
-              <h3>Online Multiplayer (Up to 8 Players)</h3>
-              <div class="btn-row" style="margin-bottom:10px;">
-                <button id="btn-quick-play" class="btn btn-amber" style="flex:1;">Quick Play</button>
-                <button id="btn-create-private" class="btn" style="flex:1;">Create Private Room</button>
-              </div>
-              <div class="btn-row">
-                <input id="inp-join-code" type="text" maxlength="6" placeholder="Room Code (e.g. COCO7)" value="${this.esc(this.joinCodeInput)}" style="flex:1; text-transform:uppercase;" />
+          <footer class="sheet-foot">
+            <button id="btn-play-offline" class="btn btn-primary btn-lg btn-block">Start match <span class="arrow">→</span></button>
+            ${
+              ONLINE_ENABLED
+                ? `
+            <div class="divider-label">Online · up to 8</div>
+            <div class="online-row">
+              <button id="btn-quick-play" class="btn btn-amber">Quick play</button>
+              <button id="btn-create-private" class="btn">Private room</button>
+              <div class="join-group">
+                <input id="inp-join-code" type="text" maxlength="6" placeholder="CODE" value="${this.esc(this.joinCodeInput)}" />
                 <button id="btn-join-room" class="btn">Join</button>
               </div>
-            </div>
-            ` : ''}
-          </div>
-
-          ${this.errorMessage ? `<div class="error-toast">${this.esc(this.errorMessage)}</div>` : ''}
+            </div>`
+                : ''
+            }
+            ${this.errorMessage ? `<div class="error-toast">${this.esc(this.errorMessage)}</div>` : ''}
+          </footer>
         </div>
       </div>
     `;
@@ -346,34 +385,19 @@ export class UIManager {
       this.playerName = nameInput.value;
     });
 
-    this.root.querySelectorAll('.swatch').forEach((el) => {
-      el.addEventListener('click', () => {
-        this.playerColor = (el as HTMLElement).dataset.color || AVATAR_COLORS[0];
-        this.renderMenu();
+    const bindPick = (selector: string, apply: (el: HTMLElement) => void) => {
+      this.root.querySelectorAll<HTMLElement>(selector).forEach((el) => {
+        el.addEventListener('click', () => {
+          apply(el);
+          this.renderMenu();
+        });
       });
-    });
-
-    this.root.querySelectorAll('.mode-pill').forEach((el) => {
-      el.addEventListener('click', () => {
-        this.selectedMode = (el as HTMLElement).dataset.mode as GameMode;
-        this.renderMenu();
-      });
-    });
-
-    const mapSel = this.root.querySelector('#sel-map') as HTMLSelectElement | null;
-    mapSel?.addEventListener('change', () => {
-      this.selectedMap = mapSel.value as MapId;
-    });
-
-    const botCountSel = this.root.querySelector('#sel-bot-count') as HTMLSelectElement | null;
-    botCountSel?.addEventListener('change', () => {
-      this.botCount = Number(botCountSel.value);
-    });
-
-    const botDiffSel = this.root.querySelector('#sel-bot-diff') as HTMLSelectElement | null;
-    botDiffSel?.addEventListener('change', () => {
-      this.botDifficulty = botDiffSel.value as BotDifficulty;
-    });
+    };
+    bindPick('.swatch', (el) => (this.playerColor = el.dataset.color || AVATAR_COLORS[0]));
+    bindPick('.mode-pill', (el) => (this.selectedMode = el.dataset.mode as GameMode));
+    bindPick('.map-tile', (el) => (this.selectedMap = el.dataset.map as MapId));
+    bindPick('[data-bots]', (el) => (this.botCount = Number(el.dataset.bots)));
+    bindPick('[data-diff]', (el) => (this.botDifficulty = el.dataset.diff as BotDifficulty));
 
     const joinInp = this.root.querySelector('#inp-join-code') as HTMLInputElement | null;
     joinInp?.addEventListener('input', () => {
@@ -434,67 +458,67 @@ export class UIManager {
   private renderLobby(): void {
     if (!this.lobby) return;
     const isHost = this.lobby.players.some((p) => p.id === this.localPlayerId && p.isHost);
+    const dis = isHost ? '' : 'disabled';
 
     this.root.innerHTML = `
-      <div class="screen-center interactive">
-        <div class="panel" style="max-width:740px;">
-          <div class="title-row">
+      <div class="screen interactive">
+        <div class="sheet sheet-narrow">
+          <header class="sheet-head">
             <div>
-              <h1 class="brand-title">Online Lobby</h1>
-              <p class="brand-sub">${this.lobby.isPublic ? 'Public Quick Play Room' : 'Private Room'} — Up to 8 Explorers</p>
+              <div class="eyebrow">${this.lobby.isPublic ? 'Public room' : 'Private room'} · ${this.lobby.players.length}/8</div>
+              <h1 class="wordmark">Lobby</h1>
             </div>
-            <button id="btn-leave-lobby" class="btn btn-danger btn-sm">Leave Room</button>
+            <button id="btn-leave-lobby" class="btn btn-sm btn-danger">Leave</button>
+          </header>
+
+          <div class="code-block">
+            <div>
+              <span class="field-label" style="margin-bottom:4px;">Room code</span>
+              <span class="code-value">${this.esc(this.lobby.code)}</span>
+            </div>
+            <button id="btn-copy-code" class="btn btn-sm">Copy</button>
           </div>
 
-          <div class="lobby-code-box">
+          <div class="lobby-grid">
             <div>
-              <small style="color:#94a3b8; display:block;">ROOM CODE</small>
-              <span class="lobby-code">${this.esc(this.lobby.code)}</span>
-            </div>
-            <button id="btn-copy-code" class="btn btn-sm">Copy Code</button>
-          </div>
-
-          <div class="grid-2" style="margin-bottom:16px;">
-            <div class="card">
-              <h3>Explorers (${this.lobby.players.length}/8)</h3>
+              <span class="field-label">Explorers</span>
               <div class="roster-list">
                 ${this.lobby.players
                   .map(
                     (p) => `
                   <div class="roster-item">
-                    <span><span class="roster-dot" style="background:${p.color}"></span>${this.esc(p.name)}</span>
-                    <small style="color:${p.isHost ? '#fbbf24' : '#94a3b8'}">${p.isHost ? 'HOST' : 'READY'}</small>
-                  </div>
-                `
+                    <span><span class="swatch-bar" style="background:${p.color}"></span>${this.esc(p.name)}</span>
+                    ${p.isHost ? '<span class="tag warn">Host</span>' : '<span class="tag ok">Ready</span>'}
+                  </div>`
                   )
                   .join('')}
               </div>
             </div>
 
-            <div class="card">
-              <h3>Match Settings ${isHost ? '' : '(Host Controlled)'}</h3>
-              <div class="field">
-                <label>Mode</label>
-                <select id="lob-mode" ${isHost ? '' : 'disabled'}>
+            <div class="stack">
+              <span class="field-label" style="margin:0;">Settings ${isHost ? '' : '· host controlled'}</span>
+              <div>
+                <label class="field-label" for="lob-mode">Mode</label>
+                <select id="lob-mode" ${dis}>
                   ${MODE_INFO.map((m) => `<option value="${m.id}" ${m.id === this.lobby!.mode ? 'selected' : ''}>${m.name}</option>`).join('')}
                 </select>
               </div>
-              <div class="field">
-                <label>Map</label>
-                <select id="lob-map" ${isHost ? '' : 'disabled'}>
-                  ${MAP_SUMMARIES.map((m) => `<option value="${m.id}" ${m.id === this.lobby!.mapId ? 'selected' : ''}>${m.name}</option>`).join('')}
+              <div>
+                <label class="field-label" for="lob-map">Course</label>
+                <select id="lob-map" ${dis}>
+                  ${MAP_SUMMARIES.map((m) => `<option value="${m.id}" ${m.id === this.lobby!.mapId ? 'selected' : ''}>${m.name} — ${m.difficulty}</option>`).join('')}
                 </select>
               </div>
-              <div class="grid-2">
-                <div class="field">
-                  <label>AI Bot Fill</label>
-                  <select id="lob-bots" ${isHost ? '' : 'disabled'}>
-                    ${[0, 1, 2, 3, 4, 5, 6, 7].map((n) => `<option value="${n}" ${n === this.lobby!.botCount ? 'selected' : ''}>${n} Bots</option>`).join('')}
+              <div style="display:grid; grid-template-columns:1fr 1fr; gap:10px;">
+                <div>
+                  <label class="field-label" for="lob-bots">Bot fill</label>
+                  <select id="lob-bots" ${dis}>
+                    ${[0, 1, 2, 3, 4, 5, 6, 7].map((n) => `<option value="${n}" ${n === this.lobby!.botCount ? 'selected' : ''}>${n}</option>`).join('')}
                   </select>
                 </div>
-                <div class="field">
-                  <label>Visibility</label>
-                  <select id="lob-vis" ${isHost ? '' : 'disabled'}>
+                <div>
+                  <label class="field-label" for="lob-vis">Visibility</label>
+                  <select id="lob-vis" ${dis}>
                     <option value="private" ${!this.lobby.isPublic ? 'selected' : ''}>Private</option>
                     <option value="public" ${this.lobby.isPublic ? 'selected' : ''}>Public</option>
                   </select>
@@ -503,12 +527,14 @@ export class UIManager {
             </div>
           </div>
 
-          ${
-            isHost
-              ? `<button id="btn-start-online" class="btn btn-primary" style="width:100%;">Start Online Match</button>`
-              : `<div class="hud-chip" style="text-align:center;">Waiting for host to launch the crossing...</div>`
-          }
-          ${this.errorMessage ? `<div class="error-toast">${this.esc(this.errorMessage)}</div>` : ''}
+          <footer class="sheet-foot">
+            ${
+              isHost
+                ? `<button id="btn-start-online" class="btn btn-primary btn-lg btn-block">Start match <span class="arrow">→</span></button>`
+                : `<div class="waiting">Waiting for host to start</div>`
+            }
+            ${this.errorMessage ? `<div class="error-toast">${this.esc(this.errorMessage)}</div>` : ''}
+          </footer>
         </div>
       </div>
     `;
@@ -520,7 +546,7 @@ export class UIManager {
     this.root.querySelector('#btn-copy-code')?.addEventListener('click', () => {
       navigator.clipboard?.writeText(this.lobby!.code).catch(() => {});
       const btn = this.root.querySelector('#btn-copy-code');
-      if (btn) btn.textContent = 'Copied!';
+      if (btn) btn.textContent = 'Copied';
     });
 
     if (isHost) {
@@ -551,44 +577,59 @@ export class UIManager {
       <div class="danger-vignette" id="hud-danger"></div>
       <div class="hud-layer ${this.touchMode ? 'touch-hud' : ''}">
         <div class="hud-top">
-          <div class="hud-chip" id="hud-mode">Loading...</div>
-          <div class="hud-progress-wrap">
-            <div style="display:flex; justify-content:space-between; font-size:0.78rem; color:#cbd5e1;">
-              <span>Start Shore</span>
-              <span id="hud-timer">00:00</span>
-              <span>Finish Shore</span>
-            </div>
-            <div class="progress-track" id="hud-progress"></div>
+          <div class="hud-panel hud-mode">
+            <span class="k" id="hud-mode-k">Mode</span>
+            <span class="v" id="hud-mode">Loading…</span>
           </div>
-          <div style="display:flex; gap:8px; align-items:center;" class="interactive">
-            <div class="hud-chip" id="hud-alive">Alive: 0</div>
-            <button id="hud-exit" class="btn btn-sm btn-danger">Exit</button>
+          <div class="hud-panel hud-clock">
+            <div class="hud-clock-row">
+              <span>Start</span>
+              <span class="hud-time" id="hud-timer">0:00</span>
+              <span>Finish</span>
+            </div>
+            <div class="progress-track" id="hud-progress"><div class="progress-fill" id="hud-progress-fill"></div></div>
+          </div>
+          <div class="hud-right interactive">
+            <div class="hud-panel hud-stat" id="hud-alive"></div>
+            <button id="hud-exit" class="icon-btn danger" aria-label="Exit match">${ICON_CLOSE}</button>
           </div>
         </div>
 
         <div class="hud-center">
           <div id="hud-banner-area"></div>
           <div class="danger-text" id="hud-danger-text"></div>
-          ${this.touchMode ? '' : '<button id="hud-lock" class="lock-prompt">Click to Lock Mouse & Play</button>'}
+          ${this.touchMode ? '' : `<button id="hud-lock" class="lock-prompt">${ICON_MOUSE}Click to lock mouse &amp; play</button>`}
           ${this.touchMode ? '' : '<div class="crosshair"></div>'}
         </div>
 
         <div class="hud-bottom">
           ${
             this.touchMode
-              ? ''
-              : `<div class="controls-strip">
-            <strong>WASD</strong> Move · <strong>Space</strong> Jump · <strong>Shift</strong> Sprint ·
-            <strong>E / Click</strong> Shove · <strong>V</strong> 1st/3rd Person · <strong>Tab</strong> Scores<br/>
-            <span class="tip"><b class="tip-red">Red ring</b> = monster strike: move out or jump! · <b class="tip-teal">Glowing stones</b> dive under the water</span>
+              ? '<span></span>'
+              : `<div class="hud-panel keys">
+            <div class="keys-row">
+              <span><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> Move</span>
+              <span><kbd>Space</kbd> Jump</span>
+              <span><kbd>Shift</kbd> Sprint</span>
+              <span><kbd>E</kbd> Shove</span>
+              <span><kbd>V</kbd> View</span>
+              <span><kbd>Tab</kbd> Scores</span>
+            </div>
+            <div class="keys-tip">
+              <span><i class="tip-red"></i>Red ring — monster strike, move or jump</span>
+              <span><i class="tip-teal"></i>Glowing stones dive under</span>
+            </div>
           </div>`
           }
           ${
             this.touchMode
               ? ''
-              : `<div style="display:flex; gap:8px;" class="interactive">
-            <div class="hud-chip" id="hud-shove">Shove: Ready</div>
-            <button id="hud-cam" class="btn btn-sm">${this.cameraMode === 'first' ? '1st Person [V]' : '3rd Person [V]'}</button>
+              : `<div class="hud-actions interactive">
+            <div class="hud-panel shove-meter">
+              <div class="row"><span>Shove</span><b id="hud-shove">Ready</b></div>
+              <div class="meter" id="hud-shove-meter"><div></div></div>
+            </div>
+            <button id="hud-cam" class="icon-btn cam-btn">${ICON_EYE}<span id="hud-cam-label">${this.cameraMode === 'first' ? '1st' : '3rd'}</span><kbd>V</kbd></button>
           </div>`
           }
         </div>
@@ -596,19 +637,27 @@ export class UIManager {
       <div id="hud-scoreboard" class="scoreboard-modal" style="display:none;"></div>
     `;
 
+    const q = (sel: string) => (this.root.querySelector(sel) as HTMLElement | null) ?? undefined;
     this.hudEls = {
-      modeInfo: this.root.querySelector('#hud-mode') as HTMLElement,
-      timer: this.root.querySelector('#hud-timer') as HTMLElement,
-      alive: this.root.querySelector('#hud-alive') as HTMLElement,
-      progressTrack: this.root.querySelector('#hud-progress') as HTMLElement,
-      bannerArea: this.root.querySelector('#hud-banner-area') as HTMLElement,
-      shoveStatus: this.root.querySelector('#hud-shove') as HTMLElement,
-      camBadge: this.root.querySelector('#hud-cam') as HTMLElement,
-      lockPrompt: (this.root.querySelector('#hud-lock') as HTMLElement) ?? undefined,
-      scoreboard: this.root.querySelector('#hud-scoreboard') as HTMLElement,
-      danger: this.root.querySelector('#hud-danger') as HTMLElement,
-      dangerText: this.root.querySelector('#hud-danger-text') as HTMLElement,
+      modeKey: q('#hud-mode-k'),
+      modeInfo: q('#hud-mode'),
+      timer: q('#hud-timer'),
+      alive: q('#hud-alive'),
+      progressTrack: q('#hud-progress'),
+      progressFill: q('#hud-progress-fill'),
+      bannerArea: q('#hud-banner-area'),
+      shoveStatus: q('#hud-shove'),
+      shoveMeter: q('#hud-shove-meter'),
+      camBadge: q('#hud-cam'),
+      camLabel: q('#hud-cam-label'),
+      lockPrompt: q('#hud-lock'),
+      scoreboard: q('#hud-scoreboard'),
+      danger: q('#hud-danger'),
+      dangerText: q('#hud-danger-text'),
     };
+    this.markers.clear();
+    this.lastBannerHtml = '';
+    this.lastAliveHtml = '';
 
     this.hudEls.lockPrompt?.addEventListener('click', () => {
       this.handlers.onRequestPointerLock();
@@ -626,56 +675,101 @@ export class UIManager {
     if (this.screen !== 'hud') return;
     const local = state.players.find((p) => p.id === localId);
     const modeLabel = MODE_INFO.find((m) => m.id === state.mode)?.name ?? state.mode;
+    const els = this.hudEls;
 
-    if (this.hudEls.modeInfo) {
-      this.hudEls.modeInfo.textContent =
-        state.mode === 'last_survivor'
-          ? `${modeLabel} · Wave ${state.wave}`
-          : `${modeLabel} · ${state.map.name}`;
+    if (els.modeInfo) {
+      const text = state.mode === 'last_survivor' ? `Wave ${state.wave}` : state.map.name;
+      if (els.modeInfo.textContent !== text) els.modeInfo.textContent = text;
+      if (els.modeKey && els.modeKey.textContent !== modeLabel) els.modeKey.textContent = modeLabel;
     }
 
-    if (this.hudEls.timer) {
+    if (els.timer) {
+      let text: string;
+      let cls = 'hud-time';
       if (state.phase === 'countdown') {
-        this.hudEls.timer.textContent = `Starting in ${Math.ceil(state.countdownTimer)}s`;
+        text = `-${Math.ceil(state.countdownTimer)}`;
+        cls += ' pending';
       } else if (state.phase === 'finishing') {
-        this.hudEls.timer.textContent = `Finish in ${state.finishingTimer.toFixed(1)}s`;
+        text = state.finishingTimer.toFixed(1);
+        cls += ' low';
       } else {
-        this.hudEls.timer.textContent = `${Math.ceil(state.timeLeft)}s`;
+        const t = Math.max(0, Math.ceil(state.timeLeft));
+        text = `${Math.floor(t / 60)}:${String(t % 60).padStart(2, '0')}`;
+        if (t <= 15) cls += ' low';
       }
+      if (els.timer.textContent !== text) els.timer.textContent = text;
+      if (els.timer.className !== cls) els.timer.className = cls;
     }
 
-    if (this.hudEls.alive) {
+    if (els.alive) {
       const alive = state.players.filter((p) => p.status === 'alive' || p.status === 'catching').length;
       const finished = state.players.filter((p) => p.status === 'finished').length;
-      this.hudEls.alive.textContent = `Alive: ${alive}/${state.players.length} · Done: ${finished}`;
-    }
-
-    if (this.hudEls.progressTrack) {
-      this.hudEls.progressTrack.innerHTML = state.players
-        .map((p) => {
-          const pct = Math.max(0, Math.min(100, (p.z / state.map.courseLength) * 100));
-          const size = p.id === localId ? 16 : 11;
-          return `<div class="progress-marker" style="left:${pct}%; background:${p.color}; width:${size}px; height:${size}px; z-index:${p.id === localId ? 5 : 2}; opacity:${p.status === 'eliminated' ? 0.35 : 1};" title="${this.esc(p.name)}"></div>`;
-        })
-        .join('');
-    }
-
-    if (this.hudEls.shoveStatus && local) {
-      if (state.mode === 'coop') {
-        this.hudEls.shoveStatus.textContent = 'Co-op: Friendly';
-      } else if (local.shoveCooldown > 0) {
-        this.hudEls.shoveStatus.textContent = `Shove: ${local.shoveCooldown.toFixed(1)}s`;
-      } else {
-        this.hudEls.shoveStatus.textContent = 'Shove: Ready';
+      const html = `<span class="s"><b>${alive}<small>/${state.players.length}</small></b>Alive</span><span class="s"><b>${finished}</b>Done</span>`;
+      if (html !== this.lastAliveHtml) {
+        els.alive.innerHTML = html;
+        this.lastAliveHtml = html;
       }
     }
 
-    if (this.hudEls.lockPrompt) {
-      this.hudEls.lockPrompt.style.display = pointerLocked ? 'none' : 'inline-block';
+    if (els.progressTrack) {
+      const seen = new Set<string>();
+      for (const p of state.players) {
+        seen.add(p.id);
+        let m = this.markers.get(p.id);
+        if (!m) {
+          m = document.createElement('div');
+          m.className = 'progress-marker';
+          m.style.background = p.color;
+          m.title = p.name;
+          els.progressTrack.appendChild(m);
+          this.markers.set(p.id, m);
+        }
+        const pct = Math.max(0, Math.min(100, (p.z / state.map.courseLength) * 100));
+        m.style.left = `${pct.toFixed(2)}%`;
+        const isMe = p.id === localId;
+        m.classList.toggle('me', isMe);
+        m.classList.toggle('out', p.status === 'eliminated');
+        m.style.zIndex = isMe ? '5' : '2';
+        if (isMe && els.progressFill) {
+          const best = Math.max(0, Math.min(100, (p.maxProgressZ / state.map.courseLength) * 100));
+          els.progressFill.style.width = `${best.toFixed(2)}%`;
+        }
+      }
+      for (const [id, m] of this.markers) {
+        if (!seen.has(id)) {
+          m.remove();
+          this.markers.delete(id);
+        }
+      }
+    }
+
+    if (els.shoveStatus && local) {
+      let label: string;
+      let frac: number;
+      if (state.mode === 'coop') {
+        label = 'Off';
+        frac = 0;
+      } else if (local.shoveCooldown > 0) {
+        label = `${local.shoveCooldown.toFixed(1)}s`;
+        frac = 1 - local.shoveCooldown / SHOVE_COOLDOWN;
+      } else {
+        label = 'Ready';
+        frac = 1;
+      }
+      if (els.shoveStatus.textContent !== label) els.shoveStatus.textContent = label;
+      els.shoveStatus.classList.toggle('ready', label === 'Ready');
+      if (els.shoveMeter) {
+        els.shoveMeter.classList.toggle('ready', frac >= 1);
+        (els.shoveMeter.firstElementChild as HTMLElement).style.transform = `scaleX(${Math.max(0, Math.min(1, frac)).toFixed(3)})`;
+      }
+    }
+
+    if (els.lockPrompt) {
+      els.lockPrompt.style.display = pointerLocked ? 'none' : 'inline-flex';
     }
 
     // Danger vignette while standing inside a telegraphed monster strike
-    if (this.hudEls.danger && this.hudEls.dangerText) {
+    if (els.danger && els.dangerText) {
       let danger = 0;
       let locked = false;
       if (local && local.status === 'alive') {
@@ -688,58 +782,106 @@ export class UIManager {
           if (m.actionTimer < 0.5) locked = true;
         }
       }
-      this.hudEls.danger.style.opacity = danger.toFixed(2);
-      this.hudEls.dangerText.textContent = danger > 0 ? (locked ? 'JUMP!' : 'MONSTER BELOW — MOVE!') : '';
-      this.hudEls.dangerText.classList.toggle('locked', locked);
+      let text = danger > 0 ? (locked ? 'Jump!' : 'Monster below — move') : '';
+      let kind = '';
+      if (!text && local && local.status === 'alive') {
+        // Standing on a vent that's about to erupt
+        if (local.grounded && local.standingSlabId) {
+          const def = state.map.slabs.find((d) => d.id === local.standingSlabId);
+          if (def?.style === 'vent' && ventPhaseAt(def, state.elapsed) !== 'idle') {
+            text = 'Vent erupting — get off';
+            danger = Math.max(danger, 0.5);
+          }
+        }
+        // Storm gust telegraph
+        if (!text && state.map.gust) {
+          const g = gustAt(state.map, state.elapsed);
+          if (g.phase !== 'none') {
+            const arrow = g.dir > 0 ? '→' : '←';
+            text = g.phase === 'warn' ? `${arrow} Gust incoming — brace` : `${arrow} ${arrow} Gust`;
+            kind = 'wind';
+          }
+        }
+      }
+      els.danger.style.opacity = kind ? '0' : danger.toFixed(2);
+      if (els.dangerText.textContent !== text) els.dangerText.textContent = text;
+      els.dangerText.classList.toggle('locked', locked);
+      els.dangerText.classList.toggle('wind', kind === 'wind');
     }
 
-    if (this.hudEls.bannerArea) {
+    if (els.bannerArea) {
       const now = performance.now();
+      let html = '';
       if (state.phase === 'countdown') {
         const count = Math.ceil(state.countdownTimer);
-        this.hudEls.bannerArea.innerHTML = `<div class="banner">${count > 0 ? count : 'CROSS!'}</div>`;
+        html = count > 0 ? `<div class="banner count" data-k="${count}">${count}</div>` : `<div class="banner count go">Go</div>`;
       } else if (now < this.bannerExpiry && this.bannerText) {
-        this.hudEls.bannerArea.innerHTML = `<div class="banner ${this.bannerTone}">${this.esc(this.bannerText)}</div>`;
+        html = `<div class="banner ${this.bannerTone}">${this.esc(this.bannerText)}</div>`;
       } else if (local?.status === 'respawning') {
-        this.hudEls.bannerArea.innerHTML = `<div class="banner danger">CAUGHT! Respawning in ${local.respawnTimer.toFixed(1)}s...</div>`;
+        html = `<div class="banner danger">Caught<span class="sub-line">Respawn in <span class="mono" id="hud-respawn">${local.respawnTimer.toFixed(1)}</span>s</span></div>`;
       } else if (local?.status === 'eliminated') {
-        this.hudEls.bannerArea.innerHTML = `<div class="banner danger">ELIMINATED — Spectating ${this.touchMode ? "(tap NEXT)" : "(← / →)"}</div>`;
+        html = `<div class="banner danger">Eliminated<span class="sub-line">Spectating · ${this.touchMode ? 'tap NEXT' : '← / → to switch'}</span></div>`;
       } else if (state.mode === 'last_survivor' && state.wave === 0) {
-        this.hudEls.bannerArea.innerHTML = `<div class="banner">GET ONTO THE SLABS! Start shore sinks in ${Math.ceil(state.waveTimer)}s</div>`;
-      } else {
-        this.hudEls.bannerArea.innerHTML = '';
+        html = `<div class="banner">Get onto the slabs<span class="sub-line">Shore sinks in <span class="mono" id="hud-wave">${Math.ceil(state.waveTimer)}</span>s</span></div>`;
+      }
+      // Rebuild only when the banner itself changes so entry animations play once;
+      // live numbers inside it are patched in place.
+      const key = html.replace(/<span class="mono" id="hud-(respawn|wave)">[^<]*<\/span>/, '#');
+      if (key !== this.lastBannerHtml) {
+        els.bannerArea.innerHTML = html;
+        this.lastBannerHtml = key;
+      } else if (local?.status === 'respawning') {
+        const el = els.bannerArea.querySelector('#hud-respawn');
+        if (el) el.textContent = local.respawnTimer.toFixed(1);
+      } else if (state.mode === 'last_survivor' && state.wave === 0) {
+        const el = els.bannerArea.querySelector('#hud-wave');
+        if (el) el.textContent = String(Math.ceil(state.waveTimer));
       }
     }
 
-    if (this.hudEls.scoreboard) {
+    if (els.scoreboard) {
       if (scoreboardOpen) {
-        this.hudEls.scoreboard.style.display = 'flex';
-        this.hudEls.scoreboard.innerHTML = `
-          <div class="panel" style="max-width:560px;">
-            <h2 style="margin-top:0;">Live Standings</h2>
-            <table class="score-table">
-              <thead><tr><th>Explorer</th><th>Status</th><th>Progress</th><th>Catches</th></tr></thead>
-              <tbody>
-                ${state.players
-                  .map(
-                    (p) => `
-                  <tr>
-                    <td><span class="roster-dot" style="background:${p.color}"></span>${this.esc(p.name)}</td>
-                    <td>${this.formatStatus(p.status)}</td>
-                    <td>${Math.round(Math.max(0, Math.min(100, (p.maxProgressZ / state.map.courseLength) * 100)))}%</td>
-                    <td>${p.deaths}</td>
-                  </tr>
-                `
-                  )
-                  .join('')}
-              </tbody>
-            </table>
+        els.scoreboard.style.display = 'flex';
+        const rows = [...state.players].sort((a, b) => b.maxProgressZ - a.maxProgressZ);
+        els.scoreboard.innerHTML = `
+          <div class="sheet">
+            <div class="sheet-title"><span>Live standings</span><span class="mono" style="color:var(--text-3)">${modeLabel}</span></div>
+            <div class="table-wrap">
+              <table class="score-table">
+                <thead><tr><th>#</th><th>Explorer</th><th>Status</th><th class="num">Progress</th><th class="num">Catches</th></tr></thead>
+                <tbody>
+                  ${rows
+                    .map(
+                      (p, i) => `
+                    <tr class="${p.id === localId ? 'me' : ''} ${i === 0 ? 'first' : ''}">
+                      <td class="rank">${String(i + 1).padStart(2, '0')}</td>
+                      <td><span class="swatch-bar" style="background:${p.color}"></span>${this.esc(p.name)}</td>
+                      <td>${this.statusTag(p.status)}</td>
+                      <td class="num">${Math.round(Math.max(0, Math.min(100, (p.maxProgressZ / state.map.courseLength) * 100)))}%</td>
+                      <td class="num">${p.deaths}</td>
+                    </tr>`
+                    )
+                    .join('')}
+                </tbody>
+              </table>
+            </div>
           </div>
         `;
       } else {
-        this.hudEls.scoreboard.style.display = 'none';
+        els.scoreboard.style.display = 'none';
       }
     }
+  }
+
+  private statusTag(status: string): string {
+    const tone: Record<string, string> = {
+      alive: 'accent',
+      catching: 'danger',
+      respawning: 'warn',
+      eliminated: 'danger',
+      finished: 'ok',
+    };
+    return `<span class="tag ${tone[status] ?? ''}">${this.formatStatus(status)}</span>`;
   }
 
   private formatStatus(status: string): string {

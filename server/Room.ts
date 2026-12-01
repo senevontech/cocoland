@@ -18,6 +18,7 @@ import type {
   ServerMessage,
   SimEvent,
   SimulationState,
+  SlabRuntimeState,
 } from '../shared/types.js';
 
 export interface ConnectedClient {
@@ -48,6 +49,8 @@ export class Room {
   private lastTickTime = 0;
   private accumulator = 0;
   private snapshotCounter = 0;
+  /** Snapshots left to keep re-sending a slab after it last changed */
+  private slabTail: number[] = [];
   private pendingEvents: SimEvent[] = [];
 
   constructor(opts: {
@@ -183,6 +186,7 @@ export class Room {
     this.lastTickTime = Date.now();
     this.accumulator = 0;
     this.snapshotCounter = 0;
+    this.slabTail = [];
 
     this.tickInterval = setInterval(() => this.stepLoop(), 16);
   }
@@ -254,10 +258,36 @@ export class Room {
       waveTimer: this.sim.waveTimer,
       startShoreSubmerged: this.sim.startShoreSubmerged,
       players: this.sim.players,
-      slabs: this.sim.slabs,
+      slabs: this.dynamicSlabs(),
       monsters: this.sim.monsters,
       events,
     });
+  }
+
+  /**
+   * Square maps have ~250 slabs but most are static. Send only the moving /
+   * sinking / settling ones (plus a few snapshots after they come to rest).
+   */
+  private dynamicSlabs(): Array<SlabRuntimeState & { i: number }> {
+    const sim = this.sim!;
+    const out: Array<SlabRuntimeState & { i: number }> = [];
+    if (this.slabTail.length !== sim.slabs.length) this.slabTail = new Array(sim.slabs.length).fill(3);
+    for (let i = 0; i < sim.slabs.length; i++) {
+      const rt = sim.slabs[i];
+      const def = sim.map.slabs[i];
+      const active =
+        def.type === 'moving' ||
+        rt.sinkPhase !== 'idle' ||
+        rt.permanentlySunk ||
+        Math.abs(rt.tiltX) + Math.abs(rt.tiltZ) > 0.002 ||
+        Math.abs(rt.y - def.y) > 0.001;
+      if (active) this.slabTail[i] = 3;
+      if (this.slabTail[i] > 0) {
+        if (!active) this.slabTail[i]--;
+        out.push({ ...rt, i });
+      }
+    }
+    return out;
   }
 
   public setClientInput(clientId: string, input: PlayerInput): void {

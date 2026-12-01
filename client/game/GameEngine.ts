@@ -92,7 +92,8 @@ export class GameEngine {
 
   public applyQuality(high: boolean): void {
     this.highQuality = high;
-    const maxDpr = high ? 2 : 1.25;
+    // 2x DPR quadruples full-screen water shading on hi-dpi desktops for little visible gain
+    const maxDpr = high ? 1.5 : 1.0;
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, maxDpr));
   }
 
@@ -127,6 +128,11 @@ export class GameEngine {
     this.mode = mode;
 
     this.world = new WorldRenderer(this.scene, this.renderer, map, mode, this.highQuality);
+    this.cameraController.ceilingY = map.ceilingY ?? Infinity;
+    // Nothing past the fog is visible: clip the camera there (big win on huge square maps)
+    const cam = this.cameraController.camera;
+    cam.far = this.world.viewDistance;
+    cam.updateProjectionMatrix();
     this.monsters = new MonsterSystem(monsters);
     this.scene.add(this.monsters.root);
 
@@ -152,6 +158,7 @@ export class GameEngine {
     }
     if (this.monsters) {
       this.scene.remove(this.monsters.root);
+      this.monsters.dispose();
       this.monsters = null;
     }
     for (const avatar of this.avatars.values()) {
@@ -175,7 +182,8 @@ export class GameEngine {
     monsters: MonsterState[],
     startShoreSubmerged: boolean,
     events: SimEvent[],
-    dt: number
+    dt: number,
+    simElapsed = 0
   ): void {
     let maxCheckpoint = 0;
     let localPlayer: PlayerState | undefined;
@@ -198,11 +206,11 @@ export class GameEngine {
 
     if (this.world) {
       this.world.water.update(dt);
-      this.world.syncSlabs(slabs, startShoreSubmerged, maxCheckpoint, dt);
+      this.world.syncSlabs(slabs, startShoreSubmerged, maxCheckpoint, dt, simElapsed);
     }
 
     if (this.monsters) {
-      this.monsters.sync(monsters, dt);
+      this.monsters.sync(monsters, dt, this.cameraController.camera.position);
     }
 
     this.syncStrikeMarkers(monsters);
@@ -219,6 +227,7 @@ export class GameEngine {
       const cam = this.cameraController.camera;
       cam.getWorldDirection(this.tmpDir);
       this.world.followFocus(cam.position.x + this.tmpDir.x * 9, cam.position.z + this.tmpDir.z * 9, 20);
+      this.world.updateCamera(cam);
     }
 
     this.renderFrame();
@@ -231,6 +240,7 @@ export class GameEngine {
       this.cameraController.camera.position.set(Math.sin(t) * 14, 7.5, 16 + Math.cos(t) * 6);
       this.cameraController.camera.lookAt(0, 0.5, 30);
       this.world.followFocus(0, 26, 34);
+      this.world.updateCamera(this.cameraController.camera);
     }
     this.particles.update(dt);
     this.renderFrame();
@@ -394,6 +404,32 @@ export class GameEngine {
           break;
         case 'finish':
           if (isLocal) SoundEngine.playVictory();
+          break;
+        case 'vent_erupt': {
+          if (ev.playerId) {
+            if (isLocal) {
+              this.cameraController.triggerShake(0.45);
+              vibrate([40, 30, 80]);
+            }
+            break;
+          }
+          const cam = this.cameraController.camera.position;
+          if (Math.hypot(cam.x - ev.x, cam.z - ev.z) < 26) SoundEngine.playVent();
+          this.particles.emitSplash(ev.x, ev.y + 0.1, ev.z, 36, 1.6);
+          this.particles.emitDust(ev.x, ev.y + 0.2, ev.z, 14);
+          break;
+        }
+        case 'vent_warn': {
+          const cam = this.cameraController.camera.position;
+          if (Math.hypot(cam.x - ev.x, cam.z - ev.z) < 14) SoundEngine.playVentWarn();
+          this.particles.emitDust(ev.x, ev.y + 0.1, ev.z, 6);
+          break;
+        }
+        case 'gust_warn':
+          SoundEngine.playGust();
+          break;
+        case 'gust':
+          this.cameraController.triggerShake(0.12);
           break;
         case 'slab_sink':
           this.world?.water.addSplashRipple(ev.x, ev.z, 1.0);

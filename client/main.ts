@@ -14,6 +14,7 @@ const viewport = document.getElementById('viewport')!;
 const uiRoot = document.getElementById('ui-root')!;
 
 const engine = new GameEngine(viewport);
+if (import.meta.env.DEV) (window as unknown as { __coco: unknown }).__coco = { engine };
 let localSession: LocalSession | null = null;
 let onlineSession: OnlineSession | null = null;
 let lastOfflineOpts: LocalMatchOptions | null = null;
@@ -24,7 +25,17 @@ engine.applyQuality(highQuality);
 let onlineLocalPlayerId: string | null = null;
 let touchControls: TouchControls | null = null;
 
-/** Phones: go fullscreen + landscape on the first in-game tap (needs a user gesture). */
+type LockableOrientation = ScreenOrientation & { lock?: (o: string) => Promise<void> };
+
+function lockLandscape(): void {
+  (screen.orientation as LockableOrientation | undefined)?.lock?.('landscape')?.catch(() => {});
+}
+
+/**
+ * Phones: go fullscreen and lock to landscape. Needs a user gesture, and most
+ * browsers only allow orientation lock while fullscreen. iOS Safari supports
+ * neither, so the portrait overlay below is the real guarantee.
+ */
 function enterMobileFullscreen(): void {
   if (!touchMode) return;
   const el = document.documentElement as HTMLElement & { webkitRequestFullscreen?: () => void };
@@ -32,13 +43,53 @@ function enterMobileFullscreen(): void {
     if (!document.fullscreenElement) {
       const req = el.requestFullscreen?.bind(el) ?? el.webkitRequestFullscreen?.bind(el);
       const result = req?.() as Promise<void> | undefined;
-      result
-        ?.then(() => (screen.orientation as ScreenOrientation & { lock?: (o: string) => Promise<void> })?.lock?.('landscape'))
-        .catch(() => {});
+      if (result) result.then(lockLandscape).catch(() => {});
+      else lockLandscape();
+    } else {
+      lockLandscape();
     }
   } catch {
     /* fullscreen not available (e.g. iOS Safari) */
   }
+}
+
+/**
+ * Landscape is mandatory on touch devices. In portrait a full-screen overlay
+ * blocks the game and offline matches pause until the device is rotated back.
+ */
+function setupOrientationGuard(): void {
+  if (!touchMode) return;
+  const overlay = document.createElement('div');
+  overlay.className = 'rotate-lock';
+  overlay.innerHTML = `
+    <div class="rotate-lock-inner">
+      <div class="rotate-phone" aria-hidden="true"><i></i></div>
+      <div class="rotate-title">Rotate your device</div>
+      <div class="rotate-sub">CocoLand plays in landscape only</div>
+    </div>`;
+  // Swallow every touch so nothing underneath reacts while portrait
+  for (const type of ['touchstart', 'touchmove', 'touchend', 'click']) {
+    overlay.addEventListener(type, (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+    }, { passive: false });
+  }
+  document.body.appendChild(overlay);
+
+  const portrait = window.matchMedia('(orientation: portrait)');
+  const apply = () => {
+    const isPortrait = portrait.matches;
+    document.body.classList.toggle('is-portrait', isPortrait);
+    localSession?.setPaused(isPortrait);
+    if (isPortrait) touchControls?.releaseAll();
+    else lockLandscape();
+  };
+  portrait.addEventListener('change', apply);
+  window.addEventListener('resize', apply);
+  apply();
+
+  // First tap anywhere: fullscreen + landscape lock (where the browser allows it)
+  window.addEventListener('touchend', () => enterMobileFullscreen(), { once: true, passive: true });
 }
 
 function hudUpdate(state: SimulationState, localId: string, scoreboardOpen: boolean): void {
@@ -222,6 +273,7 @@ if (touchMode) {
   touchControls = new TouchControls(engine.cameraController, () => {
     ui.setCameraMode(engine.cameraController.toggleViewMode());
   });
+  setupOrientationGuard();
 }
 
 async function ensureOnlineConnected(): Promise<OnlineSession> {

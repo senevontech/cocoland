@@ -1,0 +1,12 @@
+[configuration]
+entry_symbol = "gdext_rust_init"
+compatibility_minimum = 4.7
+reloadable = true
+
+[libraries]
+windows.debug.x86_64 = "res://../rust/target/debug/poolrooms.dll"
+windows.release.x86_64 = "res://../rust/target/release/poolrooms.dll"
+linux.debug.x86_64 = "res://../rust/target/debug/libpoolrooms.so"
+linux.release.x86_64 = "res://../rust/target/release/libpoolrooms.so"
+macos.debug = "res://../rust/target/debug/libpoolrooms.dylib"
+macos.release = "res://../rust/target/release/libpoolrooms.dylib"

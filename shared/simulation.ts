@@ -41,6 +41,70 @@ export const STRIKE_KNOCKBACK = 7.8;
 export const STRIKE_LIFT = 5.2;
 export const STRIKE_DODGE_HEIGHT = 0.85; // airborne players this far above the zone dodge it
 
+// Surface grip (ground acceleration). Default footing is 16.
+export const GROUND_GRIP = 16;
+export const ICE_GRIP = 1.9;
+export const TILE_GRIP = 6.5;
+/** Thin ice cracks faster than crumbling ruins */
+export const THIN_ICE_HOLD_FACTOR = 0.62;
+
+// Lava vents
+export const VENT_WARN_TIME = 1.4;
+export const VENT_ERUPT_TIME = 0.55;
+export const VENT_LAUNCH_SPEED = 14.5;
+export const VENT_THROW = 4.2;
+export const VENT_STUN = 0.35;
+
+/** Grace period before the first storm gust */
+export const GUST_GRACE = 6;
+
+export type VentPhase = 'idle' | 'warn' | 'erupt';
+
+/** Deterministic vent cycle: idle -> warn (bubbling) -> erupt (launch). */
+export function ventPhaseAt(def: SlabDefinition, elapsed: number): VentPhase {
+  if (def.style !== 'vent') return 'idle';
+  const period = def.ventPeriod ?? 6;
+  const t = (((elapsed + (def.ventPhase ?? 0)) % period) + period) % period;
+  if (t >= period - VENT_ERUPT_TIME) return 'erupt';
+  if (t >= period - VENT_ERUPT_TIME - VENT_WARN_TIME) return 'warn';
+  return 'idle';
+}
+
+export interface GustSample {
+  phase: 'none' | 'warn' | 'blow';
+  dir: number;
+  /** 0..1 progress through the current phase */
+  progress: number;
+}
+
+/** Deterministic storm gust state purely from match time (no extra net state needed). */
+export function gustAt(map: MapDefinition, elapsed: number): GustSample {
+  const g = map.gust;
+  if (!g || elapsed < GUST_GRACE) return { phase: 'none', dir: 0, progress: 0 };
+  const t = elapsed - GUST_GRACE;
+  const k = Math.floor(t / g.period);
+  const local = t - k * g.period;
+  const dir = hash01(k * 3.17 + map.seed) < 0.5 ? -1 : 1;
+  if (local < g.warning) return { phase: 'warn', dir, progress: local / g.warning };
+  if (local < g.warning + g.duration) return { phase: 'blow', dir, progress: (local - g.warning) / g.duration };
+  return { phase: 'none', dir, progress: 0 };
+}
+
+/** Time limit scales with course length so marathon maps stay finishable. */
+export function computeTimeLimit(mode: GameMode, map: MapDefinition): number {
+  const L = map.courseLength;
+  switch (mode) {
+    case 'last_survivor':
+      return 120;
+    case 'respawn_rush':
+      return Math.round(45 + L * 1.1);
+    case 'coop':
+      return Math.round(60 + L * 1.3);
+    default:
+      return Math.round(40 + L * 1.0);
+  }
+}
+
 export interface PlayerInitConfig {
   id: string;
   name: string;
@@ -116,14 +180,7 @@ export function createInitialSimulation(
 
   const monsters = createMonstersForMap(map);
 
-  const timeLimit =
-    mode === 'respawn_rush'
-      ? 130
-      : mode === 'coop'
-        ? 160
-        : mode === 'last_survivor'
-          ? 120
-          : 140;
+  const timeLimit = computeTimeLimit(mode, map);
 
   return {
     map,
@@ -150,14 +207,18 @@ export function createInitialSimulation(
 function createMonstersForMap(map: MapDefinition): MonsterState[] {
   const rng = new SeededRng(map.seed + 99);
   const monsters: MonsterState[] = [];
-  const lanes = map.monsterCount;
-  const minZ = 6;
-  const maxZ = map.courseLength - 6;
+  const count = map.monsterCount;
+  // Haunt the routes: home each monster beside an evenly-spaced lake slab
+  const anchors = map.slabs.filter((s) => s.type !== 'checkpoint');
+  const halfW = map.lakeWidth * 0.5 - 3;
 
-  for (let i = 0; i < lanes; i++) {
-    const frac = (i + 0.5) / lanes;
-    const homeZ = minZ + frac * (maxZ - minZ);
-    const homeX = (i % 2 === 0 ? -1 : 1) * rng.range(2.5, 6.5);
+  for (let i = 0; i < count; i++) {
+    const a = anchors.length > 0 ? anchors[Math.floor(((i + 0.5) / count) * anchors.length)] : null;
+    const side = rng.next() < 0.5 ? -1 : 1;
+    const homeX = a
+      ? Math.max(-halfW, Math.min(halfW, a.x + side * (a.width * 0.5 + rng.range(1.5, 3.5))))
+      : (i % 2 === 0 ? -1 : 1) * rng.range(2.5, 6.5);
+    const homeZ = a ? Math.max(6, Math.min(map.courseLength - 6, a.z + rng.range(-2, 2))) : 6 + ((i + 0.5) / count) * (map.courseLength - 12);
     monsters.push({
       id: `monster-${i}`,
       homeX,
@@ -218,6 +279,15 @@ export function stepSimulation(
 
   state.elapsed += dt;
   state.timeLeft = Math.max(0, state.timeLeft - dt);
+
+  // Storm gust telegraph / onset events
+  if (state.map.gust) {
+    const now = gustAt(state.map, state.elapsed);
+    const prev = gustAt(state.map, state.elapsed - dt);
+    if (now.phase !== prev.phase && now.phase !== 'none') {
+      state.events.push({ type: now.phase === 'warn' ? 'gust_warn' : 'gust', dir: now.dir, x: 0, y: 0, z: 0 });
+    }
+  }
 
   // 1. Update slabs (moving & sinking)
   updateSlabs(state, dt);
@@ -281,6 +351,14 @@ function updateSlabs(state: SimulationState, dt: number): void {
     const prevX = rt.x;
     const prevY = rt.y;
     const prevZ = rt.z;
+
+    if (def.style === 'vent' && state.phase === 'playing') {
+      const now = ventPhaseAt(def, t);
+      const prev = ventPhaseAt(def, t - dt);
+      if (now !== prev && now !== 'idle') {
+        state.events.push({ type: now === 'warn' ? 'vent_warn' : 'vent_erupt', slabId: def.id, x: rt.x, y: rt.y, z: rt.z });
+      }
+    }
 
     if (def.type === 'moving') {
       const range = def.moveRange ?? 3.0;
@@ -466,10 +544,22 @@ function updateAlivePlayer(
   const desiredVx = worldDirX * targetSpeed;
   const desiredVz = worldDirZ * targetSpeed;
 
-  const accel = player.stunTimer > 0 ? 3.5 : player.grounded ? 16 : 7.5;
+  let grip = GROUND_GRIP;
+  if (player.grounded && player.standingSlabId) {
+    const surface = slabDefMap.get(player.standingSlabId)?.style;
+    if (surface === 'ice') grip = ICE_GRIP;
+    else if (surface === 'tile' || surface === 'float') grip = TILE_GRIP;
+  }
+  const accel = player.stunTimer > 0 ? 3.5 : player.grounded ? grip : 7.5;
   const blend = Math.min(1, accel * dt);
   player.vx += (desiredVx - player.vx) * blend;
   player.vz += (desiredVz - player.vz) * blend;
+
+  // Storm gusts shove everyone sideways (grounded players are partly braced by grip)
+  if (state.map.gust) {
+    const gust = gustAt(state.map, state.elapsed);
+    if (gust.phase === 'blow') player.vx += gust.dir * state.map.gust.strength * dt;
+  }
 
   // Jump execution (coyote + buffer)
   if (player.jumpBufferTimer > 0 && player.coyoteTimer > 0 && player.stunTimer <= 0) {
@@ -539,7 +629,7 @@ function updateAlivePlayer(
     // Trigger sinking slab if stepped on
     if (support.slabRt && support.slabDef?.type === 'sinking' && support.slabRt.sinkPhase === 'idle') {
       support.slabRt.sinkPhase = 'warning';
-      support.slabRt.sinkTimer = SINK_HOLD_TIME;
+      support.slabRt.sinkTimer = SINK_HOLD_TIME * (support.slabDef.style === 'ice' ? THIN_ICE_HOLD_FACTOR : 1);
       state.events.push({
         type: 'slab_warn',
         slabId: support.id,
@@ -547,6 +637,26 @@ function updateAlivePlayer(
         y: support.slabRt.y,
         z: support.slabRt.z,
       });
+    }
+
+    // Erupting lava vent: hurl the player skyward and outward
+    if (support.slabRt && support.slabDef?.style === 'vent' && ventPhaseAt(support.slabDef, state.elapsed) === 'erupt') {
+      let ox = player.x - support.slabRt.x;
+      let oz = player.z - support.slabRt.z;
+      let ol = Math.hypot(ox, oz);
+      if (ol < 0.15) {
+        const a = hash01(state.tick * 0.731 + player.x * 13.1) * Math.PI * 2;
+        ox = Math.cos(a);
+        oz = Math.sin(a);
+        ol = 1;
+      }
+      player.vy = VENT_LAUNCH_SPEED;
+      player.vx += (ox / ol) * VENT_THROW;
+      player.vz += (oz / ol) * VENT_THROW;
+      player.grounded = false;
+      player.standingSlabId = null;
+      player.stunTimer = Math.max(player.stunTimer, VENT_STUN);
+      state.events.push({ type: 'vent_erupt', playerId: player.id, slabId: support.id, x: player.x, y: player.y, z: player.z });
     }
 
     // Checkpoint activation

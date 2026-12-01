@@ -173,7 +173,11 @@ export class OnlineSession {
 
       case 'snapshot':
         this.latestPlayers = msg.players;
-        this.latestSlabs = msg.slabs;
+        // Delta: only changed slabs arrive; merge them into the full list
+        for (const u of msg.slabs) {
+          const { i, ...rt } = u;
+          if (i >= 0 && i < this.latestSlabs.length) this.latestSlabs[i] = rt;
+        }
         this.latestMonsters = msg.monsters;
         this.simMeta = {
           tick: msg.tick,
@@ -251,7 +255,8 @@ export class OnlineSession {
         this.latestMonsters,
         Boolean(this.simMeta.startShoreSubmerged),
         events,
-        dt
+        dt,
+        this.simMeta.elapsed ?? 0
       );
 
       if (this.activeMap && this.localPlayerId) {

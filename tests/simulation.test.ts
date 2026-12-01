@@ -219,3 +219,22 @@ describe('CocoLand Physics & Rules Simulation', () => {
     expect(maxReached).toBeGreaterThan(20);
   });
 });
+
+describe('Map hazards', () => {
+  it('scales time limits with course length', async () => {
+    const { computeTimeLimit } = await import('../shared/simulation.js');
+    const map = getMapDefinition('poolrooms');
+    expect(computeTimeLimit('race_survival', map)).toBeGreaterThan(map.courseLength);
+    expect(computeTimeLimit('last_survivor', map)).toBe(120);
+  });
+
+  it('storm gusts are deterministic and telegraphed before blowing', async () => {
+    const { gustAt, GUST_GRACE } = await import('../shared/simulation.js');
+    const map = getMapDefinition('storm_reach');
+    const g = map.gust!;
+    expect(gustAt(map, GUST_GRACE - 1).phase).toBe('none');
+    expect(gustAt(map, GUST_GRACE + 0.1).phase).toBe('warn');
+    expect(gustAt(map, GUST_GRACE + g.warning + 0.1).phase).toBe('blow');
+    expect(gustAt(map, 40)).toEqual(gustAt(map, 40));
+  });
+});

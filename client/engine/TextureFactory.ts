@@ -283,6 +283,90 @@ class TextureFactoryImpl {
     });
   }
 
+  /** Glossy pale-cyan pool tiles with dark grout (Poolrooms). `tiles` per texture edge. */
+  getPoolTileSet(repeatX = 1, repeatY = 1, tiles = 6): PBRTextureSet {
+    return this.createFromPixels(`pooltile-v1-${repeatX}-${repeatY}-${tiles}`, 256, repeatX, repeatY, 2.4, (u, v) => {
+      const gx = (u * tiles) % 1;
+      const gy = (v * tiles) % 1;
+      const edge = Math.min(gx, 1 - gx, gy, 1 - gy);
+      const grout = edge < 0.045 ? 1 : 0;
+      const bevel = Math.min(1, edge / 0.12);
+      const cell = hash2(Math.floor(u * tiles), Math.floor(v * tiles), 1201);
+      const grime = fbmTile(u, v, 6, 3, 1213);
+      const tone = 0.93 + (cell - 0.5) * 0.06 - grime * 0.05;
+      const r = grout ? 120 : 214 * tone;
+      const g = grout ? 138 : 236 * tone;
+      const b = grout ? 140 : 238 * tone;
+      return { r, g, b, h: grout ? 0 : 0.6 + bevel * 0.4, rough: grout ? 0.85 : 0.08 + grime * 0.12 };
+    });
+  }
+
+  /** Mono-yellow damp backrooms wallpaper with faint chevron stripes and water stains. */
+  getWallpaperSet(): PBRTextureSet {
+    return this.createFromPixels('wallpaper-v1', 256, 1, 1, 0.9, (u, v) => {
+      const stripe = Math.abs(((u * 16) % 1) - 0.5) < 0.04 ? 1 : 0;
+      const chev = Math.abs(((u * 16 + Math.abs(((v * 24) % 1) - 0.5) * 0.6) % 1) - 0.5) < 0.05 ? 1 : 0;
+      const stain = Math.max(0, fbmTile(u, v, 3, 4, 1301) - 0.55) * 2.2;
+      const drip = Math.max(0, fbmTile(u * 6, v * 0.4, 6, 3, 1307) - 0.62) * 1.6 * (1 - v);
+      const dirt = Math.min(1, stain + drip);
+      const base = 0.95 - stripe * 0.06 - chev * 0.04;
+      const r = (226 - dirt * 60) * base;
+      const g = (206 - dirt * 62) * base;
+      const b = (122 - dirt * 40) * base;
+      return { r, g, b, h: 0.5 + chev * 0.1, rough: 0.82 };
+    });
+  }
+
+  /** Fluorescent ceiling: off-white acoustic tiles. */
+  getCeilingSet(): PBRTextureSet {
+    return this.createFromPixels('ceiling-v1', 128, 1, 1, 1.4, (u, v) => {
+      const gx = (u * 2) % 1;
+      const gy = (v * 2) % 1;
+      const seam = Math.min(gx, 1 - gx, gy, 1 - gy) < 0.03 ? 1 : 0;
+      const pores = hash2(Math.floor(u * 128), Math.floor(v * 128), 1409) > 0.86 ? 1 : 0;
+      const stain = Math.max(0, fbmTile(u, v, 2, 3, 1423) - 0.6) * 1.8;
+      const t = 0.9 - seam * 0.25 - pores * 0.08 - stain * 0.25;
+      return { r: 214 * t, g: 208 * t, b: 186 * t, h: 1 - seam - pores * 0.3, rough: 0.95 };
+    });
+  }
+
+  /** Clear blue glacial ice with internal fractures. */
+  getIceSet(): PBRTextureSet {
+    return this.createFromPixels('ice-v1', 256, 1, 1, 1.6, (u, v) => {
+      const cloud = fbmTile(u, v, 4, 4, 1501);
+      const crackRaw = Math.abs(fbmTile(u, v, 5, 4, 1511) - 0.5);
+      const crack = crackRaw < 0.02 ? (0.02 - crackRaw) / 0.02 : 0;
+      const frost = Math.max(0, fbmTile(u, v, 10, 3, 1523) - 0.5) * 1.4;
+      const r = 150 + cloud * 50 + crack * 90 + frost * 60;
+      const g = 196 + cloud * 36 + crack * 50 + frost * 40;
+      const b = 228 + cloud * 20 + crack * 20 + frost * 20;
+      return { r, g, b, h: 0.5 + cloud * 0.2 - crack * 0.4, rough: 0.04 + frost * 0.4 + crack * 0.2 };
+    });
+  }
+
+  getSnowSet(repeatX = 4, repeatY = 2): PBRTextureSet {
+    return this.createFromPixels(`snow-v1-${repeatX}-${repeatY}`, 256, repeatX, repeatY, 1.0, (u, v) => {
+      const drift = fbmTile(u, v, 3, 4, 1601);
+      const sparkle = hash2(Math.floor(u * 256), Math.floor(v * 256), 1607) > 0.97 ? 1 : 0;
+      const t = 0.9 + drift * 0.1;
+      return { r: 232 * t + sparkle * 20, g: 240 * t + sparkle * 15, b: 250 * t, h: drift, rough: 0.7 - sparkle * 0.4 };
+    });
+  }
+
+  /** Porous black basalt with faint ember-lit fissures. */
+  getBasaltSet(): PBRTextureSet {
+    return this.createFromPixels('basalt-v1', 256, 1, 1, 4.2, (u, v) => {
+      const base = fbmTile(u, v, 6, 5, 1701);
+      const pores = hash2(Math.floor(u * 128), Math.floor(v * 128), 1709) > 0.9 ? 1 : 0;
+      const crackRaw = Math.abs(fbmTile(u, v, 5, 4, 1721) - 0.5);
+      const crack = crackRaw < 0.025 ? (0.025 - crackRaw) / 0.025 : 0;
+      const r = 34 + base * 30 + crack * 150;
+      const g = 30 + base * 26 + crack * 50;
+      const b = 30 + base * 24 + crack * 10;
+      return { r, g, b, h: base - pores * 0.3 - crack * 0.4, rough: 0.88 - crack * 0.3 };
+    });
+  }
+
   getPalmFrondTexture(): THREE.CanvasTexture {
     if (this.frondTex) return this.frondTex;
     const w = 256;

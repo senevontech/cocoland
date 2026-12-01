@@ -1,0 +1,9 @@
+{
+  "name": "CocoLand: Lake Crossing",
+  "short_name": "CocoLand",
+  "display": "fullscreen",
+  "orientation": "landscape",
+  "background_color": "#06080a",
+  "theme_color": "#06080a",
+  "start_url": "/"
+}

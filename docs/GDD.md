@@ -70,13 +70,61 @@ All four modes are selectable in both **Offline (vs AI Bots)** and **Online Mult
 - **Moving Driftwood Rafts**: Timber/log slabs gliding along predictable sinusoidal paths across wide water channels (imparting platform velocity to standing players).
 - **Sinking / Tilting Slabs**: Cracked weathered slabs that tremble, tilt, and sink beneath the surface 1.4s after a player lands on them, then resurface 3.0s later.
 - **Tide Stones**: Algae-slick columns that bob up and down and periodically dip *below the waterline*. Their rune band glows teal when safe and flashes red while diving.
-- **Checkpoint Islands**: Larger mid-lake rocky sandbars with a lantern/totem that activates when stepped on (used in Respawn Rush and Co-op Crossing).
+- **Checkpoint Islands**: Larger mid-lake rocky sandbars with a lantern/totem that activates when stepped on (used in Respawn Rush and Co-op Crossing). Every course has **5**.
+- **Ice (Frostbite Fjord)**: Glassy floes and blocks with almost no grip (ground accel 1.9 vs 16). Momentum carries you; thin ice cracks in 0.6s instead of 0.95s.
+- **Lava Vents (Magma Caldera)**: Basalt slabs on a deterministic cycle: idle → 1.4s bubbling glow → 0.55s eruption that launches anyone on top skyward (14.5 m/s) and outward. Ride it for a huge leap, or get thrown into the lava.
+- **Pool Tiles & Floats (The Poolrooms)**: Wet tile gives reduced grip (6.5). Cracked beige tiles sink; inflatable floats drift.
+
+### Course Structure (square archipelagos)
+
+**Layout**
+- Every lake is a **200m x 200m square**.
+- The start shore runs along the whole south edge and the finish shore along the whole north edge.
+- **Six independent routes** wander north across the square (`buildArchipelago` in `shared/maps.ts`). Route character alternates between three types:
+  - steady;
+  - harder but more direct;
+  - gentler but winding.
+- Rows have an optional side stone, so routes branch and players can switch where routes pass close.
+
+**Difficulty and checkpoints**
+- Each route ramps through six difficulty acts. It has its own checkpoint island at every act boundary: 5 per route, 30 per map.
+- The main stone in every row is never a tide stone or vent, so every route is always crossable. Tests check every route individually (no gap over 5m).
+
+**Monsters**
+- About one monster per 6–7.5 lake slabs.
+- Each monster's home is beside an evenly spaced slab, so they haunt the routes.
+
+**Visibility and performance**
+- Every theme uses heavy fog: near 5–10m, far 52–80m.
+- A horizon haze band hides the far shore, so the finish is never visible from the start.
+- The camera far plane sits just past the fog.
+- The water mesh is a camera-following tile.
+- Slabs and monsters are culled by distance.
+- Static scenery is batched in 48m chunks.
+- Online snapshots send only moving or changing slabs.
+
+**Time limits** scale with course length:
+- Race: 40s + 1.0 s/m.
+- Respawn Rush: 45s + 1.1 s/m.
+- Co-op: 60s + 1.3 s/m.
+- Last Survivor: fixed 120s.
 
 ### Selectable Maps
-1. **Emerald Lagoon** (Balanced — wide stone slabs, gentle moving rafts, beginner-friendly gaps).
-2. **Sunken Ruins** (Technical — narrower ancient pillars, sinking slabs, tighter diagonal leaps).
-3. **Monster Rapids** (Challenging — fast moving driftwood ferries, sparse checkpoints, intense cross-traffic).
-4. **Procedural Seeded Lake** (Generates a fresh randomized valid crossing course per match seed).
+Each map has its own visual theme (sky, fog, light, water, terrain, scenery, particles), defined in `client/engine/Themes.ts`.
+
+1. **Emerald Lagoon** (Challenging): sunlit tropical lagoon, palms, pollen.
+2. **Sunken Ruins** (Expert): golden-hour ruins, narrow pillars, sinking flagstones.
+3. **Monster Rapids** (Brutal): overcast, choppy water, conifers, racing ferries.
+4. **Storm Reach** (Expert): night storm with rain, lightning and thunder, dead trees. **Wind gusts** every 10.5s: a 1.7s telegraph ("→ Gust incoming — brace" + rising howl), then a 1.5s sideways shove (10.5 m/s²). The gust is deterministic from match time, so online play needs no extra network state.
+5. **Magma Caldera** (Brutal): molten lava lake with drifting crust, obsidian spires, embers, a glowing volcano. Lava vents (see above).
+6. **Frostbite Fjord** (Expert): low arctic sun, snow, snow-capped pines and peaks. Ice floes and thin ice.
+7. **The Poolrooms** (Nightmare): an indoor flooded backroom.
+   - Clear pool water over a tiled floor, with tiled columns.
+   - Doorways open into yellow-wallpaper Level 0 corridors.
+   - A fluorescent ceiling flickers, with periodic power dips.
+   - The finish is an EXIT door.
+   - A standalone **Godot 4.7 + Rust** build of this exact level lives in `godot-backrooms/`.
+8. **Wild Archipelago** (Random): six randomly-ramped seeded acts.
 
 ---
 

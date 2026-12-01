@@ -1,8 +1,9 @@
 import * as THREE from 'three';
 import type { SlabRuntimeState, SlabDefinition } from '@shared/types';
+import { THEMES, type ThemeSpec } from './Themes';
 
 const MAX_RIPPLES = 12;
-const MAX_SLAB_FOAM = 40;
+const MAX_SLAB_FOAM = 24;
 
 export class WaterSystem {
   public readonly mesh: THREE.Mesh;
@@ -17,17 +18,23 @@ export class WaterSystem {
   );
   private rippleCursor = 0;
   private elapsed = 0;
+  private readonly foamOrder: number[] = [];
+  private readonly cell: number;
 
   constructor(
     lakeWidth: number,
     courseLength: number,
     sunDirection: THREE.Vector3,
-    highQuality = true
+    highQuality = true,
+    theme: ThemeSpec = THEMES.tropical
   ) {
-    const planeW = lakeWidth + 140;
-    const planeL = courseLength + 160;
-    const segs = highQuality ? 140 : 80;
-    const geo = new THREE.PlaneGeometry(planeW, planeL, segs, segs);
+    const w = theme.water;
+    // The surface is a square tile that travels with the camera: everything past
+    // the fog is invisible anyway, so we only tessellate what can be seen.
+    const size = 2 * (theme.fog.far + 24);
+    const segs = highQuality ? 150 : 84;
+    this.cell = size / segs;
+    const geo = new THREE.PlaneGeometry(size, size, segs, segs);
     geo.rotateX(-Math.PI / 2);
 
     this.material = new THREE.ShaderMaterial({
@@ -38,20 +45,26 @@ export class WaterSystem {
         uSunDir: { value: sunDirection.clone().normalize() },
         uCourseLength: { value: courseLength },
         uLakeHalfWidth: { value: lakeWidth * 0.5 },
-        uShallowColor: { value: new THREE.Color('#189b96') },
-        uDeepColor: { value: new THREE.Color('#052533') },
-        uScatterColor: { value: new THREE.Color('#2cd4bd') },
-        uSkyZenith: { value: new THREE.Color('#276ec2') },
-        uSkyHorizon: { value: new THREE.Color('#c7e6f5') },
-        uSunColor: { value: new THREE.Color('#fff6dd') },
-        uFogColor: { value: new THREE.Color('#c5e3f2') },
-        uFogNear: { value: 48.0 },
-        uFogFar: { value: 165.0 },
+        uShallowColor: { value: new THREE.Color(w.shallow) },
+        uDeepColor: { value: new THREE.Color(w.deep) },
+        uScatterColor: { value: new THREE.Color(w.scatter) },
+        uSkyZenith: { value: new THREE.Color(w.skyZenith) },
+        uSkyHorizon: { value: new THREE.Color(w.skyHorizon) },
+        uSunColor: { value: new THREE.Color(w.sun) },
+        uCausticColor: { value: new THREE.Color(w.caustic) },
+        uFoamColor: { value: new THREE.Color(w.foam) },
+        uWaveScale: { value: w.waveScale },
+        uClarity: { value: w.clarity },
+        uLava: { value: w.lava },
+        uFogColor: { value: new THREE.Color(theme.fog.color) },
+        uFogNear: { value: theme.fog.near },
+        uFogFar: { value: theme.fog.far },
         uRipples: { value: this.ripples },
         uSlabBoxes: { value: this.slabBoxes },
       },
       vertexShader: /* glsl */ `
         uniform float uTime;
+        uniform float uWaveScale;
         uniform vec4 uRipples[${MAX_RIPPLES}];
         varying vec3 vWorldPos;
         varying float vCrest;
@@ -74,6 +87,7 @@ export class WaterSystem {
           offset += gerstner(p, vec2(-0.6, 0.8), 0.08, 7.2, 0.85, uTime);
           offset += gerstner(p, vec2(0.4, -0.9), 0.06, 4.3, 1.0, uTime);
           offset += gerstner(p, vec2(-0.92, -0.38), 0.04, 2.5, 1.15, uTime);
+          offset *= uWaveScale;
 
           float ripH = 0.0;
           for (int i = 0; i < ${MAX_RIPPLES}; i++) {
@@ -104,6 +118,11 @@ export class WaterSystem {
         uniform vec3 uSkyZenith;
         uniform vec3 uSkyHorizon;
         uniform vec3 uSunColor;
+        uniform vec3 uCausticColor;
+        uniform vec3 uFoamColor;
+        uniform float uWaveScale;
+        uniform float uClarity;
+        uniform float uLava;
         uniform vec3 uFogColor;
         uniform float uFogNear;
         uniform float uFogFar;
@@ -165,7 +184,8 @@ export class WaterSystem {
             }
           }
 
-          vec3 N = normalize(vec3((hC - hX) * 2.6, 1.0, (hC - hZ) * 2.6));
+          float nAmp = 2.6 * (0.45 + 0.55 * min(uWaveScale, 2.0));
+          vec3 N = normalize(vec3((hC - hX) * nAmp, 1.0, (hC - hZ) * nAmp));
           vec3 V = normalize(cameraPosition - vWorldPos);
           vec3 R = reflect(-V, N);
 
@@ -206,7 +226,7 @@ export class WaterSystem {
           float c1 = vnoise(p * 1.8 + vec2(uTime * 0.55, -uTime * 0.42));
           float c2 = vnoise(p * 2.2 + vec2(-uTime * 0.48, uTime * 0.6));
           float caustic = pow(max(0.0001, 1.0 - abs(c1 - c2) * 2.4), 3.0);
-          bodyColor += vec3(0.07, 0.22, 0.20) * caustic * (0.25 + shallowFactor * 0.75);
+          bodyColor += uCausticColor * caustic * (0.25 + shallowFactor * 0.75) * (1.0 + (1.0 - uClarity) * 1.5);
 
           // Crisp sunlit specular glints
           vec3 H = normalize(uSunDir + V);
@@ -222,13 +242,27 @@ export class WaterSystem {
 
           vec3 color = mix(bodyColor, skyRefl, fresnel);
           color += uSunColor * (specSharp * 2.4 + specSoft);
-          color = mix(color, vec3(0.92, 0.97, 0.99), totalFoam);
+          color = mix(color, uFoamColor, totalFoam);
+
+          if (uLava > 0.5) {
+            // Molten surface: slow-drifting dark crust plates over glowing magma
+            float plate = vnoise(p * 0.55 + vec2(uTime * 0.04, uTime * 0.025)) * 0.65
+                        + vnoise(p * 1.7 - vec2(uTime * 0.05, -uTime * 0.03)) * 0.35;
+            float crust = smoothstep(0.46, 0.6, plate);
+            float pulse = 0.85 + 0.15 * sin(uTime * 1.4 + p.x * 0.35 + p.y * 0.27);
+            vec3 magma = mix(uShallowColor * 2.2, uScatterColor * 2.6, caustic * 0.6) * pulse;
+            vec3 rock = uDeepColor * (0.35 + foamNoise * 0.25);
+            vec3 lava = mix(magma, rock, crust);
+            lava = mix(lava, uFoamColor * 2.4, totalFoam * 0.75 * (1.0 - crust));
+            color = lava;
+          }
 
           float viewDist = length(cameraPosition - vWorldPos);
           float fogFactor = smoothstep(uFogNear, uFogFar, viewDist);
           color = mix(color, uFogColor, fogFactor);
 
           float alpha = clamp(mix(0.84, 0.99, fresnel + totalFoam + (1.0 - shallowFactor) * 0.35), 0.84, 0.99);
+          alpha = clamp(alpha - (1.0 - uClarity) * 0.6 + totalFoam * 0.3, 0.3, 1.0);
           gl_FragColor = vec4(color, alpha);
         }
       `,
@@ -236,21 +270,36 @@ export class WaterSystem {
 
     this.mesh = new THREE.Mesh(geo, this.material);
     this.mesh.position.set(0, 0, courseLength * 0.5);
+    this.mesh.frustumCulled = false;
+    void lakeWidth;
   }
 
-  public updateSlabFoam(defs: SlabDefinition[], states: SlabRuntimeState[]): void {
-    const count = Math.min(MAX_SLAB_FOAM, states.length);
-    for (let i = 0; i < count; i++) {
+  /** Recentres the water tile under the camera, snapped to its vertex grid so waves don't swim. */
+  public follow(x: number, z: number): void {
+    this.mesh.position.set(Math.round(x / this.cell) * this.cell, 0, Math.round(z / this.cell) * this.cell);
+  }
+
+  /** Foam rings for the MAX_SLAB_FOAM slabs nearest the focus point (long courses have 100+ slabs). */
+  public updateSlabFoam(defs: SlabDefinition[], states: SlabRuntimeState[], focusZ = 0): void {
+    const order = this.foamOrder;
+    order.length = 0;
+    for (let i = 0; i < states.length; i++) order.push(i);
+    if (states.length > MAX_SLAB_FOAM) {
+      order.sort((a, b) => Math.abs(states[a].z - focusZ) - Math.abs(states[b].z - focusZ));
+    }
+    const count = Math.min(MAX_SLAB_FOAM, order.length);
+    for (let k = 0; k < count; k++) {
+      const i = order[k];
       const rt = states[i];
       const def = defs[i];
       if (!rt || !def || rt.sinkPhase === 'sunk' || rt.y < -0.5) {
-        this.slabBoxes[i].set(9999, 9999, 0.05, 0.05);
+        this.slabBoxes[k].set(9999, 9999, 0.05, 0.05);
       } else {
-        this.slabBoxes[i].set(rt.x, rt.z, def.width * 0.5, def.depth * 0.5);
+        this.slabBoxes[k].set(rt.x, rt.z, def.width * 0.5, def.depth * 0.5);
       }
     }
-    for (let i = count; i < MAX_SLAB_FOAM; i++) {
-      this.slabBoxes[i].set(9999, 9999, 0.05, 0.05);
+    for (let k = count; k < MAX_SLAB_FOAM; k++) {
+      this.slabBoxes[k].set(9999, 9999, 0.05, 0.05);
     }
   }
 

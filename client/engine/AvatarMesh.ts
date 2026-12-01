@@ -180,24 +180,30 @@ export class AvatarMesh {
 
   private createNameplate(name: string, colorHex: string): THREE.Sprite {
     const canvas = document.createElement('canvas');
-    canvas.width = 256;
-    canvas.height = 64;
+    // 2x resolution of the 4:1 sprite for crisp text; sharp tag sized to the name.
+    canvas.width = 512;
+    canvas.height = 128;
     const ctx = canvas.getContext('2d')!;
 
-    ctx.fillStyle = 'rgba(10, 18, 28, 0.72)';
-    ctx.beginPath();
-    ctx.roundRect(16, 12, 224, 40, 20);
-    ctx.fill();
+    const label = name.slice(0, 14);
+    ctx.font = '600 44px Inter, "Segoe UI", system-ui, sans-serif';
+    const textW = Math.min(440, ctx.measureText(label).width);
+    const barW = 8;
+    const padX = 22;
+    const w = barW + padX * 2 + textW;
+    const h = 72;
+    const x = (512 - w) / 2;
+    const y = (128 - h) / 2;
 
-    ctx.strokeStyle = colorHex;
-    ctx.lineWidth = 3;
-    ctx.stroke();
+    ctx.fillStyle = 'rgba(6, 8, 10, 0.78)';
+    ctx.fillRect(x, y, w, h);
+    ctx.fillStyle = colorHex;
+    ctx.fillRect(x, y, barW, h);
 
-    ctx.fillStyle = '#f8fafc';
-    ctx.font = 'bold 24px system-ui, sans-serif';
-    ctx.textAlign = 'center';
+    ctx.fillStyle = '#f3f5f6';
+    ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
-    ctx.fillText(name.slice(0, 14), 128, 33);
+    ctx.fillText(label, x + barW + padX, 64 + 2, 440);
 
     const tex = new THREE.CanvasTexture(canvas);
     tex.colorSpace = THREE.SRGBColorSpace;

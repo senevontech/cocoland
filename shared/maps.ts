@@ -1,4 +1,4 @@
-import type { MapDefinition, MapId, SlabDefinition } from './types.js';
+import type { MapDefinition, MapId, MapTheme, SlabDefinition, SlabStyle } from './types.js';
 
 export class SeededRng {
   private state: number;
@@ -81,314 +81,436 @@ function checkpoint(id: string, x: number, z: number, width: number, depth: numb
   return { id, type: 'checkpoint', x, y: 0.65, z, width, height: 1.1, depth, checkpointIndex: index, style: 'sandbar' };
 }
 
-/** Finish shore lip sits at courseLength - 2.2; keep the last gap ~3.4m. */
-function courseLengthAfter(slabs: SlabDefinition[], gap = 3.4): number {
-  let back = 0;
-  for (const s of slabs) back = Math.max(back, s.z + s.depth * 0.5 + (s.moveAxis === 'z' ? s.moveRange ?? 0 : 0));
-  return Math.round((back + gap + 2.2) * 10) / 10;
+// --- Course composer ------------------------------------------------------
+//
+// Long courses are built as a sequence of seeded "acts" separated by
+// checkpoints. Each act ramps difficulty: smaller footholds, longer gaps,
+// faster rafts and more crumbling / diving pieces. Generation is fully
+// deterministic so server, clients and the Godot port all agree.
+
+type PieceKind = 'solid' | 'pillar' | 'sinker' | 'raftX' | 'raftZ' | 'tide' | 'vent';
+
+interface ActSpec {
+  rows: number;
+  weights: Record<PieceKind, number>;
+  /** Slab width range (X) */
+  width: [number, number];
+  /** Edge-to-edge gap from the previous row (Z) — keep max <= 4.25 */
+  gap: [number, number];
+  raftSpeed: [number, number];
+  tideSpeed: [number, number];
+  ventPeriod: [number, number];
+  twoLaneChance: number;
 }
 
-function createEmeraldLagoon(): MapDefinition {
-  const slabs: SlabDefinition[] = [
-    // Row 1 — first real leap off the beach (3.5m gaps)
-    solid('el-1a', -4.6, 7.2, 3.2, 3.0),
-    sinker('el-1b', 0.4, 7.2, 2.9, 2.9),
-    solid('el-1c', 5.4, 7.2, 3.0, 3.0),
+/** Maps piece kinds to slab styles for a map's look (and surface physics). */
+interface Skin {
+  solid: SlabStyle;
+  pillar: SlabStyle;
+  sinker: SlabStyle;
+  raft: SlabStyle;
+  tide: SlabStyle;
+  checkpoint: SlabStyle;
+  vents: boolean;
+}
 
-    // Row 2 — sliding raft or a lonely side stone
-    raft('el-2a', -2.4, 13.6, 3.4, 2.9, 'x', 3.2, 1.3, 0),
-    solid('el-2b', 5.6, 13.6, 2.6, 2.7, 0.74),
+const SKIN_LAKE: Skin = { solid: 'stone', pillar: 'ruin', sinker: 'ruin', raft: 'wood', tide: 'tide', checkpoint: 'sandbar', vents: false };
+const SKIN_RUINS: Skin = { ...SKIN_LAKE, solid: 'ruin' };
+const SKIN_VOLCANIC: Skin = { solid: 'stone', pillar: 'stone', sinker: 'ruin', raft: 'stone', tide: 'tide', checkpoint: 'sandbar', vents: true };
+const SKIN_FROZEN: Skin = { solid: 'ice', pillar: 'stone', sinker: 'ice', raft: 'ice', tide: 'tide', checkpoint: 'sandbar', vents: false };
+const SKIN_POOL: Skin = { solid: 'tile', pillar: 'tile', sinker: 'tile', raft: 'float', tide: 'tide', checkpoint: 'tile', vents: false };
 
-    // Row 3 — tide stone in the middle, crumbling ruin on the right
-    solid('el-3a', -5.6, 20.0, 2.6, 2.7, 0.72),
-    tide('el-3b', 0.6, 20.0, 2.8, 2.8, 0.95, 0),
-    sinker('el-3c', 6.0, 20.0, 2.6, 2.7),
+type Bias = Partial<Record<PieceKind, number>>;
+const RAPIDS_BIAS: Bias = { raftX: 1.6, raftZ: 1.5, solid: 0.6 };
 
-    // Row 4
-    solid('el-4a', -2.2, 26.4, 2.6, 2.8, 0.76),
-    raft('el-4b', 4.6, 26.2, 3.0, 2.8, 'z', 1.1, 1.4, 0.8),
-
-    checkpoint('el-cp1', 0.0, 33.3, 8.2, 4.2, 1),
-
-    // Row 5
-    sinker('el-5a', -4.2, 40.4, 2.6, 2.7),
-    raft('el-5b', 2.6, 40.4, 3.2, 2.8, 'x', 3.6, 1.4, 1.2),
-
-    // Row 6 — three narrow options
-    solid('el-6a', -6.2, 46.9, 2.4, 2.6, 0.74),
-    tide('el-6b', -0.4, 46.9, 2.6, 2.6, 1.05, 2.2),
-    solid('el-6c', 5.6, 46.9, 2.4, 2.6, 0.74),
-
-    // Row 7 — twin crumblers
-    sinker('el-7a', -3.0, 53.4, 2.6, 2.6),
-    sinker('el-7b', 3.0, 53.4, 2.6, 2.6),
-
-    // Row 8 — long ferry across the channel
-    raft('el-8a', 0.0, 59.9, 3.4, 2.8, 'x', 5.0, 0.9, 0),
-    pillar('el-8b', -6.6, 59.9, 2.3, 2.5),
-
-    checkpoint('el-cp2', 0.0, 67.0, 7.2, 4.0, 2),
-
-    // Row 9
-    solid('el-9a', -3.6, 73.8, 2.5, 2.6, 0.76),
-    tide('el-9b', 3.0, 73.8, 2.5, 2.6, 1.1, 4.0),
-
-    // Row 10 — final hurdle
-    sinker('el-10a', -5.4, 80.2, 2.5, 2.6),
-    raft('el-10b', 1.6, 80.2, 3.0, 2.7, 'x', 3.4, 1.5, 0.5),
-  ];
-
+/**
+ * Difficulty ramp. `level` 1 (warm-up) .. 5 (gauntlet); `tier` shifts the
+ * whole map harder; `bias` multiplies piece weights for a map's flavour.
+ */
+function rampAct(level: number, tier = 0, bias: Bias = {}, rows = 9): ActSpec {
+  const L = level;
+  const w: Record<PieceKind, number> = {
+    solid: Math.max(0.6, 3.4 - 0.6 * L),
+    pillar: 1.8,
+    sinker: 1.8 + 0.4 * L + 0.3 * tier,
+    raftX: 1.6 + 0.3 * L,
+    raftZ: 0.5 + 0.2 * L,
+    tide: 0.9 + 0.4 * L + 0.3 * tier,
+    vent: 1.4 + 0.25 * L,
+  };
+  for (const k of Object.keys(bias) as PieceKind[]) w[k] *= bias[k]!;
   return {
-    id: 'emerald_lagoon',
-    name: 'Emerald Lagoon',
-    description: 'Sunlit turquoise lagoon with mossy stones, drifting rafts, tide stones and two sandbar checkpoints.',
-    seed: 101,
-    lakeWidth: 34,
-    courseLength: courseLengthAfter(slabs),
+    rows,
+    weights: w,
+    width: [2.35 - 0.1 * L, 2.95 - 0.12 * L],
+    gap: [Math.min(3.85, 3.2 + 0.1 * L + 0.05 * tier), Math.min(4.25, 3.8 + 0.1 * L)],
+    raftSpeed: [1.05 + 0.1 * L, 1.4 + 0.1 * L],
+    tideSpeed: [0.9 + 0.1 * L, 1.2 + 0.1 * L],
+    ventPeriod: [5.4 - 0.3 * L, 6.6 - 0.3 * L],
+    twoLaneChance: 0.3,
+  };
+}
+
+function pickKind(rng: SeededRng, weights: Record<PieceKind, number>, allowed: (k: PieceKind) => boolean): PieceKind {
+  const kinds = (Object.keys(weights) as PieceKind[]).filter((k) => allowed(k) && weights[k] > 0);
+  let total = 0;
+  for (const k of kinds) total += weights[k];
+  let r = rng.next() * total;
+  for (const k of kinds) {
+    r -= weights[k];
+    if (r <= 0) return k;
+  }
+  return kinds[kinds.length - 1] ?? 'solid';
+}
+
+function buildPiece(
+  kind: PieceKind,
+  id: string,
+  x: number,
+  z: number,
+  width: number,
+  depth: number,
+  laneIdx: number,
+  act: ActSpec,
+  skin: Skin,
+  rng: SeededRng
+): SlabDefinition {
+  let slab: SlabDefinition;
+  switch (kind) {
+    case 'raftX':
+    case 'raftZ': {
+      const axis = kind === 'raftX' ? 'x' : 'z';
+      const speed = rng.range(act.raftSpeed[0], act.raftSpeed[1]);
+      // Keep peak raft speed (range * speed) humane: <= ~5.6 m/s
+      const range = Math.min(axis === 'x' ? rng.range(2.4, 3.6) : rng.range(1.0, 1.4), 5.6 / speed);
+      slab = raft(id, x, z, width + 0.3, depth, axis, range, speed, laneIdx * Math.PI + rng.range(0, 1.2));
+      slab.style = skin.raft;
+      if (skin.raft === 'stone' || skin.raft === 'ice') slab.y = 0.55;
+      break;
+    }
+    case 'sinker':
+      slab = sinker(id, x, z, width, depth, rng.range(0.64, 0.78));
+      slab.style = skin.sinker;
+      break;
+    case 'tide':
+      slab = tide(id, x, z, width, depth, rng.range(act.tideSpeed[0], act.tideSpeed[1]), rng.range(0, Math.PI * 2));
+      slab.style = skin.tide;
+      break;
+    case 'vent': {
+      slab = solid(id, x, z, width + 0.2, depth, rng.range(0.68, 0.8));
+      slab.style = 'vent';
+      const period = rng.range(act.ventPeriod[0], act.ventPeriod[1]);
+      slab.ventPeriod = Math.round(period * 100) / 100;
+      slab.ventPhase = Math.round(rng.range(0, period) * 100) / 100;
+      break;
+    }
+    case 'pillar':
+      slab = pillar(id, x, z, width - 0.3, depth - 0.2, rng.range(0.78, 0.95));
+      slab.style = skin.pillar;
+      break;
+    default:
+      slab = solid(id, x, z, width, depth, rng.range(0.62, 0.82));
+      slab.style = skin.solid;
+  }
+  return slab;
+}
+
+// --- Square archipelago -----------------------------------------------------
+//
+// Every lake is a SIZE x SIZE square. The start shore runs along the whole
+// south edge (z = 0) and the finish shore along the whole north edge
+// (z = SIZE). Several independent routes wander north across the square;
+// each one ramps difficulty act by act and has its own checkpoint island at
+// every act boundary, so players pick a line and can switch where routes
+// pass close. Fully deterministic (server, clients and the Godot port agree).
+
+export const LAKE_SIZE = 200;
+const ACTS = 6;
+
+export interface ArchipelagoSpec {
+  prefix: string;
+  seed: number;
+  skin: Skin;
+  /** Difficulty level per act (length ACTS), see rampAct */
+  levels: number[];
+  tier: number;
+  bias?: Bias;
+  routes?: number;
+  size?: number;
+}
+
+/** Route character: steady / harder-but-direct / gentler-but-winding. */
+const ROUTE_TIER = [0, 0.8, -0.5];
+const ROUTE_WANDER = [2.2, 1.4, 3.0];
+
+export function buildArchipelago(spec: ArchipelagoSpec): { slabs: SlabDefinition[]; size: number } {
+  const size = spec.size ?? LAKE_SIZE;
+  const routes = spec.routes ?? 6;
+  const halfW = size * 0.5;
+  const finishLip = size - 2.2;
+  const actLen = (finishLip - 2.2) / ACTS;
+  const spread = halfW - 16;
+  const xLimit = halfW - 8;
+  const slabs: SlabDefinition[] = [];
+
+  for (let r = 0; r < routes; r++) {
+    const rng = new SeededRng(spec.seed + r * 7919);
+    const lane = -spread + (2 * spread * (r + 0.5)) / routes + rng.range(-4, 4);
+    const routeTier = spec.tier + ROUTE_TIER[r % 3];
+    const wander = ROUTE_WANDER[r % 3];
+    let x = lane;
+    let back = 2.2;
+    let cp = 1;
+    let row = 0;
+
+    const pushRow = (z: number, depth: number, act: ActSpec, allowSide: boolean) => {
+      const id = `${spec.prefix}-r${r}-${row}`;
+      const width = rng.range(act.width[0], act.width[1]);
+      // Main slab is never a tide stone / vent: every row stays crossable
+      const mainKind = pickKind(rng, act.weights, (k) => k !== 'tide' && k !== 'vent');
+      const main = buildPiece(mainKind, `${id}-m`, x, z + rng.range(-0.12, 0.12), width, depth, 0, act, spec.skin, rng);
+      slabs.push(main);
+      let rowBack = main.z + main.depth * 0.5;
+      if (allowSide && rng.next() < 0.45) {
+        const side = rng.next() < 0.5 ? -1 : 1;
+        const sx = Math.max(-xLimit, Math.min(xLimit, x + side * rng.range(5.4, 6.2)));
+        const sKind = pickKind(rng, act.weights, (k) => k !== 'vent' || spec.skin.vents);
+        const alt = buildPiece(sKind, `${id}-s`, sx, z + rng.range(-0.12, 0.12), rng.range(act.width[0], act.width[1]), depth, 1, act, spec.skin, rng);
+        slabs.push(alt);
+        rowBack = Math.max(rowBack, alt.z + alt.depth * 0.5);
+      }
+      row++;
+      return rowBack;
+    };
+
+    while (finishLip - back > 8.0) {
+      const actIdx = Math.min(ACTS - 1, Math.floor((back - 2.2) / actLen));
+      if (actIdx >= cp && cp < ACTS) {
+        const depth = rng.range(3.6, 4.0);
+        const z = back + rng.range(3.4, 3.8) + depth * 0.5;
+        x = Math.max(-xLimit, Math.min(xLimit, x + rng.range(-1, 1)));
+        const c = checkpoint(`${spec.prefix}-r${r}-cp${cp}`, x, z, rng.range(5.6, 7.0), depth, cp);
+        c.style = spec.skin.checkpoint;
+        slabs.push(c);
+        cp++;
+        back = z + depth * 0.5;
+        continue;
+      }
+      const act = rampAct(spec.levels[actIdx], routeTier, spec.bias ?? {}, 1);
+      const depth = rng.range(2.3, 2.7);
+      const z = back + rng.range(act.gap[0], act.gap[1]) + depth * 0.5;
+      x += rng.range(-wander, wander) + (lane - x) * 0.25;
+      x = Math.max(-xLimit, Math.min(xLimit, x));
+      back = pushRow(z, depth, act, true);
+    }
+
+    // Close the last gap to the finish shore with a single stepping stone
+    const remaining = finishLip - back;
+    if (remaining > 4.2) {
+      const act = rampAct(spec.levels[ACTS - 1], routeTier, spec.bias ?? {}, 1);
+      const depth = 2.4;
+      pushRow(back + remaining * 0.5, depth, act, false);
+    }
+  }
+
+  return { slabs, size };
+}
+
+function archipelagoMap(
+  base: Omit<MapDefinition, 'lakeWidth' | 'courseLength' | 'slabs' | 'monsterCount' | 'startShoreDepth' | 'finishShoreDepth' | 'shoreHeight'>,
+  spec: ArchipelagoSpec,
+  monsterDensity = 7
+): MapDefinition {
+  const { slabs, size } = buildArchipelago(spec);
+  const lakeSlabs = slabs.filter((s) => s.type !== 'checkpoint').length;
+  return {
+    ...base,
+    lakeWidth: size,
+    courseLength: size,
     startShoreDepth: 10,
     finishShoreDepth: 10,
     shoreHeight: 0.58,
     slabs,
-    monsterCount: 7,
-    strikeInterval: 7.5,
-    strikeWindup: 1.25,
+    monsterCount: Math.max(8, Math.round(lakeSlabs / monsterDensity)),
   };
+}
+
+// --- Maps -----------------------------------------------------------------------
+
+function createEmeraldLagoon(): MapDefinition {
+  return archipelagoMap(
+    {
+      id: 'emerald_lagoon',
+      name: 'Emerald Lagoon',
+      description: 'A wide sunlit lagoon of mossy stones, drifting rafts and tide stones. Many routes, one finish.',
+      seed: 101,
+      strikeInterval: 7.5,
+      strikeWindup: 1.25,
+      theme: 'tropical',
+    },
+    { prefix: 'el', seed: 1101, skin: SKIN_LAKE, levels: [1, 1.5, 2, 2.5, 3, 3.5], tier: 0 },
+    7.5
+  );
 }
 
 function createSunkenRuins(): MapDefinition {
-  const slabs: SlabDefinition[] = [
-    sinker('sr-1a', -4.0, 7.3, 2.5, 2.6),
-    pillar('sr-1b', 0.8, 7.3, 2.2, 2.4),
-    sinker('sr-1c', 5.4, 7.3, 2.5, 2.6),
-
-    tide('sr-2a', -6.2, 13.7, 2.4, 2.4, 1.1, 0),
-    sinker('sr-2b', -1.4, 13.9, 2.4, 2.4),
-    pillar('sr-2c', 3.4, 13.9, 2.1, 2.2, 0.9),
-    tide('sr-2d', 7.6, 13.7, 2.4, 2.4, 1.1, Math.PI),
-
-    raft('sr-3a', -3.4, 20.4, 2.8, 2.6, 'x', 3.6, 1.4, 0.2),
-    pillar('sr-3b', 0.2, 20.6, 2.0, 2.0, 0.95),
-    raft('sr-3c', 3.8, 20.4, 2.8, 2.6, 'x', 3.6, 1.4, Math.PI + 0.2),
-
-    sinker('sr-4a', -4.8, 26.9, 2.4, 2.5),
-    sinker('sr-4b', 0.0, 27.0, 2.4, 2.5),
-    sinker('sr-4c', 4.8, 26.9, 2.4, 2.5),
-
-    checkpoint('sr-cp1', 0.0, 33.8, 6.8, 3.8, 1),
-
-    pillar('sr-5a', -5.4, 40.3, 2.1, 2.2, 0.9),
-    raft('sr-5b', 0.0, 40.5, 2.9, 2.6, 'x', 4.0, 1.3, 0),
-    tide('sr-5c', 5.4, 40.3, 2.3, 2.3, 1.2, 1.4),
-
-    sinker('sr-6a', -3.2, 46.8, 2.3, 2.4),
-    tide('sr-6b', 3.2, 46.8, 2.3, 2.4, 1.15, 3.6),
-
-    raft('sr-7a', -4.2, 53.4, 2.7, 2.5, 'z', 1.3, 1.7, 0),
-    sinker('sr-7b', 0.0, 53.2, 2.3, 2.4),
-    raft('sr-7c', 4.2, 53.4, 2.7, 2.5, 'z', 1.3, 1.7, Math.PI),
-
-    pillar('sr-8a', -2.6, 60.0, 2.1, 2.2, 0.92),
-    pillar('sr-8b', 3.0, 60.0, 2.1, 2.2, 0.92),
-
-    checkpoint('sr-cp2', 0.0, 66.6, 6.0, 3.6, 2),
-
-    tide('sr-9a', -4.0, 73.0, 2.3, 2.3, 1.25, 0.6),
-    sinker('sr-9b', 0.6, 73.2, 2.3, 2.4),
-    tide('sr-9c', 5.0, 73.0, 2.3, 2.3, 1.25, 0.6 + Math.PI),
-
-    raft('sr-10a', -1.0, 79.6, 2.8, 2.5, 'x', 4.6, 1.15, 0.9),
-    sinker('sr-10b', 6.2, 79.6, 2.3, 2.4),
-  ];
-
-  return {
-    id: 'sunken_ruins',
-    name: 'Sunken Ruins',
-    description: 'Ancient temple pillars, crumbling flagstones and tide stones that vanish under the surface.',
-    seed: 202,
-    lakeWidth: 34,
-    courseLength: courseLengthAfter(slabs),
-    startShoreDepth: 10,
-    finishShoreDepth: 10,
-    shoreHeight: 0.58,
-    slabs,
-    monsterCount: 8,
-    strikeInterval: 6.0,
-    strikeWindup: 1.1,
-  };
+  return archipelagoMap(
+    {
+      id: 'sunken_ruins',
+      name: 'Sunken Ruins',
+      description: 'Ancient temple pillars, crumbling flagstones and tide stones that vanish under the surface.',
+      seed: 202,
+      strikeInterval: 6.0,
+      strikeWindup: 1.1,
+      theme: 'ruins',
+    },
+    { prefix: 'sr', seed: 2202, skin: SKIN_RUINS, levels: [1.5, 2, 2.5, 3, 3.5, 4], tier: 1 }
+  );
 }
 
 function createMonsterRapids(): MapDefinition {
-  const slabs: SlabDefinition[] = [
-    raft('mr-1a', -3.0, 7.3, 3.0, 2.7, 'x', 3.6, 1.5, 0),
-    sinker('mr-1b', 5.0, 7.3, 2.4, 2.5),
-
-    tide('mr-2a', -5.8, 13.8, 2.3, 2.3, 1.3, 0.5),
-    raft('mr-2b', 1.4, 13.8, 2.8, 2.6, 'z', 1.3, 2.0, 1.1),
-
-    raft('mr-3a', 0.0, 20.4, 3.2, 2.6, 'x', 7.0, 0.8, 0),
-    pillar('mr-3b', -7.6, 20.4, 2.0, 2.1, 0.9),
-
-    sinker('mr-4a', -3.0, 27.0, 2.3, 2.4),
-    tide('mr-4b', 3.2, 27.0, 2.3, 2.4, 1.35, 2.0),
-
-    checkpoint('mr-cp1', 0.0, 33.9, 6.0, 3.6, 1),
-
-    raft('mr-5a', -4.2, 40.6, 2.8, 2.5, 'x', 4.0, 1.4, 0.4),
-    raft('mr-5b', 4.2, 40.8, 2.8, 2.5, 'x', 4.0, 1.4, Math.PI + 0.4),
-
-    sinker('mr-6a', -5.8, 47.2, 2.2, 2.3),
-    pillar('mr-6b', 0.0, 47.2, 1.9, 2.0, 0.95),
-    tide('mr-6c', 5.8, 47.2, 2.2, 2.3, 1.4, 1.0),
-
-    raft('mr-7a', -3.2, 53.9, 2.7, 2.5, 'z', 1.5, 2.1, 0),
-    raft('mr-7b', 3.2, 53.9, 2.7, 2.5, 'z', 1.5, 2.1, Math.PI),
-
-    tide('mr-8a', -4.0, 61.0, 2.2, 2.2, 1.5, 0),
-    sinker('mr-8b', 1.0, 61.0, 2.2, 2.3),
-    tide('mr-8c', 6.0, 61.0, 2.2, 2.2, 1.5, Math.PI),
-
-    checkpoint('mr-cp2', 0.0, 67.8, 5.4, 3.4, 2),
-
-    raft('mr-9a', 0.0, 74.4, 3.0, 2.5, 'x', 7.5, 0.75, 0.3),
-
-    pillar('mr-10a', -4.6, 80.8, 1.9, 2.0, 0.95),
-    sinker('mr-10b', 0.4, 80.8, 2.2, 2.3),
-    tide('mr-10c', 5.4, 80.8, 2.1, 2.1, 1.6, 2.6),
-
-    raft('mr-11a', -1.4, 87.2, 2.8, 2.5, 'x', 5.0, 1.1, 1.7),
-  ];
-
-  return {
-    id: 'monster_rapids',
-    name: 'Monster Rapids',
-    description: 'High-speed ferries, plunging tide stones and relentless leviathans that hunt you on every slab.',
-    seed: 303,
-    lakeWidth: 36,
-    courseLength: courseLengthAfter(slabs),
-    startShoreDepth: 10,
-    finishShoreDepth: 10,
-    shoreHeight: 0.58,
-    slabs,
-    monsterCount: 9,
-    strikeInterval: 4.6,
-    strikeWindup: 0.95,
-  };
+  return archipelagoMap(
+    {
+      id: 'monster_rapids',
+      name: 'Monster Rapids',
+      description: 'High-speed ferries, plunging tide stones and relentless leviathans that hunt you on every slab.',
+      seed: 303,
+      strikeInterval: 4.6,
+      strikeWindup: 0.95,
+      theme: 'rapids',
+    },
+    { prefix: 'mr', seed: 3303, skin: SKIN_LAKE, levels: [2, 2.5, 3, 3.5, 4, 4.5], tier: 2, bias: RAPIDS_BIAS },
+    6
+  );
 }
 
-/**
- * Generates a deterministic procedural lake course. Consecutive rows keep an
- * edge-to-edge gap of ~3.3-4.3m: tough, but always within a sprint jump.
- */
+function createStormReach(): MapDefinition {
+  return archipelagoMap(
+    {
+      id: 'storm_reach',
+      name: 'Storm Reach',
+      description: 'A black-sky crossing lashed by gale-force gusts. Watch the wind warning or get blown off your slab.',
+      seed: 404,
+      strikeInterval: 6.0,
+      strikeWindup: 1.1,
+      theme: 'storm',
+      gust: { period: 10.5, strength: 10.5, duration: 1.5, warning: 1.7 },
+    },
+    { prefix: 'st', seed: 4401, skin: SKIN_LAKE, levels: [1, 2, 2, 3, 4, 5], tier: 1, bias: { raftX: 1.25 } }
+  );
+}
+
+function createMagmaCaldera(): MapDefinition {
+  return archipelagoMap(
+    {
+      id: 'magma_caldera',
+      name: 'Magma Caldera',
+      description: 'Basalt islands over a molten lake. Vents erupt on a rhythm and hurl you skyward: ride them or get thrown into the lava.',
+      seed: 505,
+      strikeInterval: 5.4,
+      strikeWindup: 1.05,
+      theme: 'volcanic',
+    },
+    { prefix: 'mc', seed: 5501, skin: SKIN_VOLCANIC, levels: [1, 2, 3, 3, 4, 5], tier: 2, bias: { tide: 0.6, raftZ: 0.7 } }
+  );
+}
+
+function createFrostbiteFjord(): MapDefinition {
+  return archipelagoMap(
+    {
+      id: 'frostbite_fjord',
+      name: 'Frostbite Fjord',
+      description: 'Glassy ice floes with zero grip and thin ice that cracks under you. Momentum is your enemy.',
+      seed: 606,
+      strikeInterval: 6.4,
+      strikeWindup: 1.15,
+      theme: 'frozen',
+    },
+    // Slippery footing is hard enough: fewer tide stones, more floes & thin ice
+    { prefix: 'ff', seed: 6601, skin: SKIN_FROZEN, levels: [1, 2, 2, 3, 4, 4], tier: 1, bias: { tide: 0.45, sinker: 1.2, solid: 1.3 } },
+    7.5
+  );
+}
+
+export function createPoolrooms(): MapDefinition {
+  return archipelagoMap(
+    {
+      id: 'poolrooms',
+      name: 'The Poolrooms',
+      description: 'An endless flooded backroom of humming lights and wet tile. Something swims beneath the still water.',
+      seed: 707,
+      strikeInterval: 5.6,
+      strikeWindup: 1.05,
+      theme: 'poolrooms',
+      ceilingY: 9.5,
+    },
+    { prefix: 'pr', seed: 7701, skin: SKIN_POOL, levels: [2, 2, 3, 4, 4, 5], tier: 2, bias: { raftZ: 1.4, tide: 1.15 } },
+    6.5
+  );
+}
+
+/** Deterministic procedural archipelago: random route count and difficulty ramp per seed. */
 export function createProceduralMap(seed = 4040): MapDefinition {
   const rng = new SeededRng(seed);
-  const slabs: SlabDefinition[] = [];
-  const rowCount = 13;
-  const checkpointRows = [4, 9];
-  let zCursor = 7.3;
-
-  for (let row = 0; row < rowCount; row++) {
-    if (checkpointRows.includes(row)) {
-      const idx = checkpointRows.indexOf(row) + 1;
-      slabs.push(checkpoint(`proc-cp${idx}`, rng.range(-1.5, 1.5), zCursor + 0.6, rng.range(5.8, 7.6), 3.8, idx));
-      zCursor += 7.2;
-      continue;
-    }
-
-    const lanes = rng.next() < 0.3 ? 2 : 3;
-    const laneXs = lanes === 2 ? [-3.6, 3.6] : [-5.8, 0.0, 5.8];
-    // Guarantee at least one non-tide slab per row so it's always crossable
-    const safeLane = rng.int(0, laneXs.length - 1);
-
-    for (let i = 0; i < laneXs.length; i++) {
-      const id = `proc-${row}-${i}`;
-      const baseX = laneXs[i] + rng.range(-0.8, 0.8);
-      const z = zCursor + rng.range(-0.25, 0.25);
-      const width = rng.range(2.2, 2.9);
-      const depth = rng.range(2.3, 2.7);
-      const roll = rng.next();
-
-      if (roll < 0.28) {
-        const axis = rng.next() < 0.7 ? 'x' : 'z';
-        slabs.push(
-          raft(
-            id,
-            baseX,
-            z,
-            width + 0.3,
-            depth,
-            axis,
-            axis === 'x' ? rng.range(2.4, 3.6) : rng.range(1.0, 1.4),
-            rng.range(1.1, 1.6),
-            i * Math.PI + rng.range(0, 1.2)
-          )
-        );
-      } else if (roll < 0.52) {
-        slabs.push(sinker(id, baseX, z, width, depth, rng.range(0.64, 0.78)));
-      } else if (roll < 0.7 && i !== safeLane) {
-        slabs.push(tide(id, baseX, z, width, depth, rng.range(0.95, 1.4), rng.range(0, Math.PI * 2)));
-      } else if (rng.next() < 0.5) {
-        slabs.push(pillar(id, baseX, z, width - 0.3, depth - 0.2, rng.range(0.78, 0.95)));
-      } else {
-        slabs.push(solid(id, baseX, z, width, depth, rng.range(0.62, 0.82)));
-      }
-    }
-
-    zCursor += rng.range(6.0, 6.6);
-  }
-
-  return {
-    id: 'procedural',
-    name: `Wild Archipelago #${seed % 1000}`,
-    description: 'Procedurally charted lake crossing with randomized rafts, tide stones, pillars, and sinking ruins.',
-    seed,
-    lakeWidth: 36,
-    courseLength: courseLengthAfter(slabs),
-    startShoreDepth: 10,
-    finishShoreDepth: 10,
-    shoreHeight: 0.58,
-    slabs,
-    monsterCount: 8,
-    strikeInterval: 6.0,
-    strikeWindup: 1.1,
-  };
+  const levels: number[] = [];
+  for (let a = 0; a < ACTS; a++) levels.push(Math.min(5, 1 + a * 0.8 + rng.range(-0.3, 0.5)));
+  const routes = rng.int(5, 7);
+  const tier = rng.int(0, 2);
+  const bias: Bias = { raftX: rng.range(0.7, 1.4), tide: rng.range(0.7, 1.4), sinker: rng.range(0.8, 1.3) };
+  return archipelagoMap(
+    {
+      id: 'procedural',
+      name: `Wild Archipelago #${seed % 1000}`,
+      description: 'Procedurally charted archipelago with randomized routes, rafts, tide stones, pillars and sinking ruins.',
+      seed,
+      strikeInterval: 6.0,
+      strikeWindup: 1.1,
+      theme: (['tropical', 'ruins', 'rapids'] as MapTheme[])[seed % 3],
+    },
+    { prefix: 'proc', seed: seed * 7 + 1, skin: SKIN_LAKE, levels, tier, bias, routes }
+  );
 }
 
 export function getMapDefinition(mapId: MapId, seed?: number): MapDefinition {
   switch (mapId) {
-    case 'emerald_lagoon':
-      return createEmeraldLagoon();
     case 'sunken_ruins':
       return createSunkenRuins();
     case 'monster_rapids':
       return createMonsterRapids();
+    case 'storm_reach':
+      return createStormReach();
+    case 'magma_caldera':
+      return createMagmaCaldera();
+    case 'frostbite_fjord':
+      return createFrostbiteFjord();
+    case 'poolrooms':
+      return createPoolrooms();
     case 'procedural':
       return createProceduralMap(seed ?? 4040);
+    case 'emerald_lagoon':
+    default:
+      return createEmeraldLagoon();
   }
 }
 
+export const ALL_MAP_IDS: MapId[] = [
+  'emerald_lagoon',
+  'sunken_ruins',
+  'monster_rapids',
+  'storm_reach',
+  'magma_caldera',
+  'frostbite_fjord',
+  'poolrooms',
+  'procedural',
+];
+
 export const MAP_SUMMARIES: Array<{ id: MapId; name: string; difficulty: string; description: string }> = [
-  {
-    id: 'emerald_lagoon',
-    name: 'Emerald Lagoon',
-    difficulty: 'Challenging',
-    description: 'Mossy stones, sliding rafts and tide stones. Two sandbar checkpoints.',
-  },
-  {
-    id: 'sunken_ruins',
-    name: 'Sunken Ruins',
-    difficulty: 'Expert',
-    description: 'Narrow pillars, crumbling flagstones and vanishing tide stones.',
-  },
-  {
-    id: 'monster_rapids',
-    name: 'Monster Rapids',
-    difficulty: 'Brutal',
-    description: 'Racing ferries, tiny footholds and leviathans that strike constantly.',
-  },
-  {
-    id: 'procedural',
-    name: 'Wild Archipelago',
-    difficulty: 'Random',
-    description: 'A freshly generated, tough crossing layout every match.',
-  },
+  { id: 'emerald_lagoon', name: 'Emerald Lagoon', difficulty: 'Challenging', description: 'A wide sunlit lagoon of mossy stones, rafts and tide stones. Pick your route.' },
+  { id: 'sunken_ruins', name: 'Sunken Ruins', difficulty: 'Expert', description: 'Narrow pillars, crumbling flagstones and vanishing tide stones.' },
+  { id: 'monster_rapids', name: 'Monster Rapids', difficulty: 'Brutal', description: 'Racing ferries, tiny footholds and leviathans that strike constantly.' },
+  { id: 'storm_reach', name: 'Storm Reach', difficulty: 'Expert', description: 'Gale-force gusts shove you sideways. Brace when the wind warning flashes.' },
+  { id: 'magma_caldera', name: 'Magma Caldera', difficulty: 'Brutal', description: 'Erupting vents launch you into the air over a lake of lava.' },
+  { id: 'frostbite_fjord', name: 'Frostbite Fjord', difficulty: 'Expert', description: 'Zero-grip ice floes and thin ice that cracks beneath you.' },
+  { id: 'poolrooms', name: 'The Poolrooms', difficulty: 'Nightmare', description: 'A flooded backroom of wet tile and flickering lights. Something swims below.' },
+  { id: 'procedural', name: 'Wild Archipelago', difficulty: 'Random', description: 'A freshly generated, punishing archipelago every match.' },
 ];

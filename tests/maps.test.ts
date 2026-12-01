@@ -1,26 +1,60 @@
 import { describe, expect, it } from 'vitest';
-import { createProceduralMap, getMapDefinition } from '../shared/maps.js';
+import { ALL_MAP_IDS, createProceduralMap, getMapDefinition } from '../shared/maps.js';
+import type { SlabDefinition } from '../shared/types.js';
 
-describe('Lake Map Definitions', () => {
-  it('validates all preset maps have reachable slab gaps and valid shores', () => {
-    for (const id of ['emerald_lagoon', 'sunken_ruins', 'monster_rapids'] as const) {
+/** Route id from `${prefix}-r${route}-...` */
+function routeOf(s: SlabDefinition): string {
+  return s.id.split('-').slice(0, 2).join('-');
+}
+
+describe('Square archipelago maps', () => {
+  it('are square, large and stay inside the lake', () => {
+    for (const id of ALL_MAP_IDS) {
       const map = getMapDefinition(id);
-      expect(map.slabs.length).toBeGreaterThanOrEqual(15);
-      expect(map.monsterCount).toBeGreaterThanOrEqual(4);
-      expect(map.courseLength).toBeGreaterThan(40);
-
-      // Sort slabs by Z and verify consecutive Z-gaps don't exceed safe jump reach (~5.2m edge-to-edge)
-      const sorted = [...map.slabs].sort((a, b) => a.z - b.z);
-      const firstFrontZ = sorted[0].z - sorted[0].depth * 0.5;
-      expect(firstFrontZ - 2.2).toBeLessThanOrEqual(4.5);
-
-      for (let i = 1; i < sorted.length; i++) {
-        const prev = sorted[i - 1];
-        const curr = sorted[i];
-        const prevBack = prev.z + prev.depth * 0.5 + (prev.moveAxis === 'z' ? prev.moveRange ?? 0 : 0);
-        const currFront = curr.z - curr.depth * 0.5 - (curr.moveAxis === 'z' ? curr.moveRange ?? 0 : 0);
-        expect(currFront - prevBack).toBeLessThanOrEqual(5.0);
+      expect(map.lakeWidth).toBe(map.courseLength);
+      expect(map.lakeWidth).toBeGreaterThanOrEqual(180);
+      expect(new Set(map.slabs.map((s) => s.id)).size).toBe(map.slabs.length);
+      for (const s of map.slabs) {
+        const reach = s.width * 0.5 + (s.moveAxis === 'x' ? s.moveRange ?? 0 : 0);
+        expect(Math.abs(s.x) + reach).toBeLessThanOrEqual(map.lakeWidth * 0.5);
+        expect(s.z).toBeGreaterThan(2.2);
+        expect(s.z).toBeLessThan(map.courseLength - 2.2);
       }
+    }
+  });
+
+  it('every route is crossable start to finish with five checkpoints', () => {
+    for (const id of ALL_MAP_IDS) {
+      const map = getMapDefinition(id);
+      const routes = new Map<string, SlabDefinition[]>();
+      for (const s of map.slabs) {
+        const r = routeOf(s);
+        if (!routes.has(r)) routes.set(r, []);
+        routes.get(r)!.push(s);
+      }
+      expect(routes.size).toBeGreaterThanOrEqual(5);
+
+      for (const [route, slabs] of routes) {
+        expect(slabs.filter((s) => s.type === 'checkpoint').map((s) => s.checkpointIndex).sort()).toEqual([1, 2, 3, 4, 5]);
+        const sorted = [...slabs].sort((a, b) => a.z - b.z);
+        expect(sorted[0].z - sorted[0].depth * 0.5 - 2.2, `${id} ${route} first`).toBeLessThanOrEqual(4.5);
+        let back = 2.2;
+        for (const s of sorted) {
+          const front = s.z - s.depth * 0.5;
+          expect(front - back, `${id} ${route} ${s.id}`).toBeLessThanOrEqual(5.0);
+          back = Math.max(back, s.z + s.depth * 0.5);
+        }
+        expect(map.courseLength - 2.2 - back, `${id} ${route} finish`).toBeLessThanOrEqual(5.0);
+      }
+    }
+  });
+
+  it('gives vents a cycle and only uses vents on volcanic maps', () => {
+    for (const id of ALL_MAP_IDS) {
+      const vents = getMapDefinition(id).slabs.filter((s) => s.style === 'vent');
+      if (id === 'magma_caldera') expect(vents.length).toBeGreaterThan(0);
+      else expect(vents.length).toBe(0);
+      for (const v of vents) expect(v.ventPeriod).toBeGreaterThan(2);
     }
   });
 

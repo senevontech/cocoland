@@ -31,6 +31,9 @@ export function vibrate(pattern: number | number[]): void {
 }
 
 const STICK_RADIUS = 58;
+
+const ICON = (body: string) =>
+  `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" stroke-linejoin="miter">${body}</svg>`;
 const LOOK_SENS_X = 0.0068;
 const LOOK_SENS_Y = 0.0052;
 
@@ -46,7 +49,6 @@ export class TouchControls {
   private readonly stickKnob: HTMLDivElement;
   private readonly sprintBtn: HTMLButtonElement;
   private readonly shoveBtn: HTMLButtonElement;
-  private readonly shoveFill: HTMLDivElement;
   private readonly spectateBtn: HTMLButtonElement;
   private readonly actionButtons: HTMLDivElement;
 
@@ -69,16 +71,15 @@ export class TouchControls {
       <div class="touch-zone touch-zone-right" data-zone="look"></div>
       <div class="stick-base"><div class="stick-knob"></div></div>
       <div class="touch-buttons">
-        <button class="tbtn tbtn-shove" data-btn="shove"><div class="tbtn-fill"></div><span>SHOVE</span></button>
-        <button class="tbtn tbtn-sprint" data-btn="sprint"><span>SPRINT</span></button>
-        <button class="tbtn tbtn-jump" data-btn="jump"><span>JUMP</span></button>
+        <button class="tbtn tbtn-shove" data-btn="shove">${ICON('<path d="M4 12h12M12 6l6 6-6 6"/>')}<span>SHOVE</span></button>
+        <button class="tbtn tbtn-sprint" data-btn="sprint">${ICON('<path d="M6 6l6 6-6 6M13 6l6 6-6 6"/>')}<span>RUN</span></button>
+        <button class="tbtn tbtn-jump" data-btn="jump">${ICON('<path d="M5 15l7-7 7 7"/>')}<span>JUMP</span></button>
       </div>
       <div class="touch-top">
         <button class="tbtn-sm" data-btn="cam">CAM</button>
         <button class="tbtn-sm" data-btn="scores">SCORES</button>
         <button class="tbtn-sm tbtn-spectate" data-btn="spectate">NEXT ▶</button>
       </div>
-      <div class="rotate-hint">Rotate to landscape for the best view</div>
     `;
     document.body.appendChild(this.root);
 
@@ -86,7 +87,6 @@ export class TouchControls {
     this.stickKnob = this.root.querySelector('.stick-knob') as HTMLDivElement;
     this.sprintBtn = this.root.querySelector('[data-btn="sprint"]') as HTMLButtonElement;
     this.shoveBtn = this.root.querySelector('[data-btn="shove"]') as HTMLButtonElement;
-    this.shoveFill = this.root.querySelector('.tbtn-fill') as HTMLDivElement;
     this.spectateBtn = this.root.querySelector('[data-btn="spectate"]') as HTMLButtonElement;
     this.actionButtons = this.root.querySelector('.touch-buttons') as HTMLDivElement;
 
@@ -114,13 +114,26 @@ export class TouchControls {
     this.root.style.display = 'none';
   }
 
+  /** Drop every held stick / look / button (e.g. when the device rotates to portrait). */
+  public releaseAll(): void {
+    this.resetStick();
+    this.lookId = null;
+    touchState.jumpHeld = false;
+    touchState.scoreboard = false;
+    touchState.jumpQueued = false;
+    touchState.shoveQueued = false;
+    this.root.querySelectorAll('.pressed').forEach((el) => el.classList.remove('pressed'));
+  }
+
   /** Per-frame HUD refresh for cooldown fill / contextual buttons. */
   public updateStatus(shoveCooldownFrac: number, shoveEnabled: boolean, spectating: boolean): void {
     if (!this.visible) return;
     this.actionButtons.style.display = spectating ? 'none' : '';
     this.shoveBtn.style.display = shoveEnabled ? '' : 'none';
-    this.shoveFill.style.transform = `scaleY(${Math.max(0, Math.min(1, shoveCooldownFrac))})`;
-    this.shoveBtn.classList.toggle('cooling', shoveCooldownFrac > 0.001);
+    const cd = Math.max(0, Math.min(1, shoveCooldownFrac));
+    this.shoveBtn.style.setProperty('--cd', cd.toFixed(3));
+    this.shoveBtn.classList.toggle('cooling', cd > 0.001);
+    this.shoveBtn.classList.toggle('ready', cd <= 0.001);
     this.spectateBtn.style.display = spectating ? '' : 'none';
   }
 
