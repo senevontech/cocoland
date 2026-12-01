@@ -11,6 +11,7 @@ interface SlabMeshEntry {
   beaconMat?: THREE.MeshStandardMaterial;
   beaconLight?: THREE.PointLight;
   flagMesh?: THREE.Mesh;
+  runeMat?: THREE.MeshStandardMaterial;
 }
 
 function pseudoNoise3(x: number, y: number, z: number, seed: number): number {
@@ -120,6 +121,10 @@ export class WorldRenderer {
   private envRT: THREE.WebGLRenderTarget | null = null;
   private map!: MapDefinition;
   private mode!: GameMode;
+  private sun!: THREE.DirectionalLight;
+  private shadowHalfSize = 0;
+  private motes: THREE.Points | null = null;
+  private moteBase: Float32Array | null = null;
 
   constructor(
     scene: THREE.Scene,
@@ -143,8 +148,83 @@ export class WorldRenderer {
     this.buildShores(map, mode);
     this.buildPerimeterFoliage(map);
     this.buildSlabs(map.slabs);
+    this.buildAmbientMotes(map, highQuality);
 
     scene.add(this.root);
+  }
+
+  /**
+   * Keeps the sun's shadow frustum tightly centred on the action so shadows
+   * stay crisp on long courses instead of being smeared over the whole lake.
+   */
+  public followFocus(x: number, z: number, halfSize = 20): void {
+    const dist = 60;
+    this.sun.position.set(x + this.sunDirection.x * dist, this.sunDirection.y * dist, z + this.sunDirection.z * dist);
+    this.sun.target.position.set(x, 0, z);
+    this.sun.target.updateMatrixWorld();
+    if (this.shadowHalfSize !== halfSize) {
+      this.shadowHalfSize = halfSize;
+      const cam = this.sun.shadow.camera;
+      cam.left = -halfSize;
+      cam.right = halfSize;
+      cam.top = halfSize;
+      cam.bottom = -halfSize;
+      cam.near = 15;
+      cam.far = 120;
+      cam.updateProjectionMatrix();
+    }
+  }
+
+  /** Sun-lit pollen / spray motes drifting over the lake for depth & atmosphere. */
+  private buildAmbientMotes(map: MapDefinition, highQuality: boolean): void {
+    const count = highQuality ? 420 : 160;
+    const positions = new Float32Array(count * 3);
+    for (let i = 0; i < count; i++) {
+      positions[i * 3] = (Math.random() - 0.5) * (map.lakeWidth + 10);
+      positions[i * 3 + 1] = 0.4 + Math.random() * 5.5;
+      positions[i * 3 + 2] = -8 + Math.random() * (map.courseLength + 16);
+    }
+    this.moteBase = positions.slice();
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+
+    const c = document.createElement('canvas');
+    c.width = c.height = 32;
+    const g = c.getContext('2d')!;
+    const grad = g.createRadialGradient(16, 16, 0, 16, 16, 16);
+    grad.addColorStop(0, 'rgba(255,255,240,1)');
+    grad.addColorStop(0.4, 'rgba(255,245,200,0.5)');
+    grad.addColorStop(1, 'rgba(255,240,200,0)');
+    g.fillStyle = grad;
+    g.fillRect(0, 0, 32, 32);
+    const tex = new THREE.CanvasTexture(c);
+
+    const mat = new THREE.PointsMaterial({
+      size: 0.16,
+      map: tex,
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      opacity: 0.75,
+      sizeAttenuation: true,
+    });
+    this.motes = new THREE.Points(geo, mat);
+    this.motes.frustumCulled = false;
+    this.root.add(this.motes);
+  }
+
+  private updateMotes(t: number): void {
+    if (!this.motes || !this.moteBase) return;
+    const attr = this.motes.geometry.getAttribute('position') as THREE.BufferAttribute;
+    const arr = attr.array as Float32Array;
+    const base = this.moteBase;
+    for (let i = 0; i < arr.length; i += 3) {
+      const k = i * 0.37;
+      arr[i] = base[i] + Math.sin(t * 0.35 + k) * 0.9;
+      arr[i + 1] = base[i + 1] + Math.sin(t * 0.6 + k * 1.7) * 0.35;
+      arr[i + 2] = base[i + 2] + Math.cos(t * 0.28 + k) * 0.9;
+    }
+    attr.needsUpdate = true;
   }
 
   private buildSkyAndEnvironment(scene: THREE.Scene, renderer: THREE.WebGLRenderer): void {
@@ -183,6 +263,7 @@ export class WorldRenderer {
     this.root.add(hemi);
 
     const sun = new THREE.DirectionalLight('#fff2d6', 2.45);
+    this.sun = sun;
     const centerZ = map.courseLength * 0.5;
     sun.position.set(
       this.sunDirection.x * 75,
@@ -484,7 +565,8 @@ export class WorldRenderer {
     const fPos = frondGeo.attributes.position;
     for (let i = 0; i < fPos.count; i++) {
       const y = fPos.getY(i);
-      const t = y / (3.3 * scale);
+      // Clamp: the base row can land at -1e-16 after translate, and pow(negative, 1.6) is NaN
+      const t = Math.max(0, y / (3.3 * scale));
       // Graceful outward arch & gravity droop
       const zArch = Math.pow(t, 1.6) * 1.45 * scale;
       const yDrop = -Math.pow(Math.max(0, t - 0.35), 2) * 2.2 * scale;
@@ -616,7 +698,7 @@ export class WorldRenderer {
 
       let mainMat: THREE.MeshStandardMaterial;
 
-      if (def.type === 'moving' || def.style === 'wood') {
+      if (def.style === 'wood' || (def.type === 'moving' && def.style !== 'tide')) {
         // Lashed round timber driftwood raft (no box!)
         mainMat = new THREE.MeshStandardMaterial({
           map: woodTex.map,
@@ -710,6 +792,41 @@ export class WorldRenderer {
         continue;
       }
 
+      if (def.style === 'tide') {
+        // Barnacled, algae-slick tide column with a glowing rune band that warns when it dives
+        mainMat = new THREE.MeshStandardMaterial({
+          map: stoneTex.map,
+          normalMap: stoneTex.normalMap,
+          normalScale: new THREE.Vector2(1.3, 1.3),
+          roughnessMap: stoneTex.roughnessMap,
+          roughness: 0.38,
+          color: '#7fb3a4',
+          vertexColors: true,
+        });
+        const colGeo = createSculptedSlabGeometry(def.width, def.height, def.depth, idx * 9.1, false);
+        const col = new THREE.Mesh(colGeo, mainMat);
+        col.castShadow = true;
+        col.receiveShadow = true;
+        group.add(col);
+
+        const runeMat = new THREE.MeshStandardMaterial({
+          color: '#22d3ee',
+          emissive: '#06b6d4',
+          emissiveIntensity: 1.6,
+          roughness: 0.3,
+        });
+        const ringR = Math.min(def.width, def.depth) * 0.5 * 0.92;
+        const rune = new THREE.Mesh(new THREE.TorusGeometry(ringR, 0.05, 6, 40), runeMat);
+        rune.rotation.x = Math.PI / 2;
+        rune.scale.set(def.width / Math.min(def.width, def.depth), def.depth / Math.min(def.width, def.depth), 1);
+        rune.position.y = 0.02;
+        group.add(rune);
+
+        this.root.add(group);
+        this.slabEntries.set(def.id, { def, group, mainMat, runeMat });
+        continue;
+      }
+
       // Solid stone or Ancient Ruin sculpted boulders
       const isRuin = def.type === 'sinking' || def.style === 'ruin';
       const tex = isRuin ? ruinTex : stoneTex;
@@ -755,7 +872,7 @@ export class WorldRenderer {
       let rollX = rt.tiltX;
       let rollZ = rt.tiltZ;
 
-      if (entry.def.type === 'moving' && rt.sinkPhase !== 'sunk') {
+      if (entry.def.type === 'moving' && entry.def.style !== 'tide' && rt.sinkPhase !== 'sunk') {
         bobY = Math.sin(nowSec * 2.4 + i) * 0.035;
         rollX += Math.sin(nowSec * 1.9 + i) * 0.025;
         rollZ += Math.cos(nowSec * 2.1 + i) * 0.025;
@@ -773,6 +890,20 @@ export class WorldRenderer {
         entry.mainMat.emissiveIntensity = 0;
       }
 
+      if (entry.runeMat) {
+        // Teal when safe, flashing red while diving toward the waterline
+        const diving = rt.vy < -0.05 && rt.y < 0.75;
+        if (diving) {
+          const pulse = 0.5 + 0.5 * Math.sin(nowSec * 16);
+          entry.runeMat.color.setRGB(1, 0.25, 0.2);
+          entry.runeMat.emissive.setRGB(0.9 * pulse + 0.2, 0.08, 0.04);
+        } else {
+          entry.runeMat.color.set('#22d3ee');
+          entry.runeMat.emissive.set('#06b6d4');
+        }
+        entry.runeMat.emissiveIntensity = rt.y > 0.1 ? 1.6 : 0.3;
+      }
+
       if (entry.beaconMat && entry.def.checkpointIndex) {
         if (maxCheckpointReached >= entry.def.checkpointIndex) {
           entry.beaconMat.color.set('#34d399');
@@ -786,10 +917,16 @@ export class WorldRenderer {
       }
     }
 
+    this.updateMotes(nowSec);
     void this.mode;
   }
 
   public dispose(): void {
+    if (this.motes) {
+      this.motes.geometry.dispose();
+      (this.motes.material as THREE.PointsMaterial).map?.dispose();
+      (this.motes.material as THREE.Material).dispose();
+    }
     this.water.dispose();
     this.envRT?.dispose();
   }

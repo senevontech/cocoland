@@ -7,10 +7,11 @@
     "dev": "concurrently -n CLIENT,SERVER -c cyan,green \"vite\" \"tsx watch server/index.ts\"",
     "dev:client": "vite",
     "dev:server": "tsx watch server/index.ts",
-    "build": "vite build && tsc -p tsconfig.server.json",
-    "start": "node dist/server/server/index.js",
+    "build": "vite build",
+    "start": "node server-dist/server/index.js",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run"
+    "test": "vitest run",
+    "build:server": "vite build --mode server && tsc -p tsconfig.server.json"
   },
   "dependencies": {
     "three": "^0.174.0",

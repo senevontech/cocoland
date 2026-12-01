@@ -29,9 +29,17 @@ export const SHOVE_IMPULSE = 8.4;
 export const CATCH_DURATION = 0.55;
 export const RESPAWN_DURATION = 1.6;
 export const COOP_RESPAWN_DURATION = 4.0;
-export const SINK_HOLD_TIME = 1.35;
+export const SINK_HOLD_TIME = 0.95;
 export const SINK_DOWN_TIME = 0.45;
-export const SINK_RESURFACE_DELAY = 2.9;
+export const SINK_RESURFACE_DELAY = 3.2;
+
+// Monster strike (telegraphed breach attack on players standing on slabs)
+export const STRIKE_RADIUS = 1.45;
+export const STRIKE_LOCK_TIME = 0.5; // final part of windup where the target zone stops tracking
+export const STRIKE_HUNT_RANGE = 9.5;
+export const STRIKE_KNOCKBACK = 7.8;
+export const STRIKE_LIFT = 5.2;
+export const STRIKE_DODGE_HEIGHT = 0.85; // airborne players this far above the zone dodge it
 
 export interface PlayerInitConfig {
   id: string;
@@ -110,12 +118,12 @@ export function createInitialSimulation(
 
   const timeLimit =
     mode === 'respawn_rush'
-      ? 95
+      ? 130
       : mode === 'coop'
-        ? 120
+        ? 160
         : mode === 'last_survivor'
           ? 120
-          : 110;
+          : 140;
 
   return {
     map,
@@ -166,9 +174,21 @@ function createMonstersForMap(map: MapDefinition): MonsterState[] {
       targetPlayerId: null,
       actionTimer: 0,
       jawOpen: 0,
+      strikeX: homeX,
+      strikeY: 0,
+      strikeZ: homeZ,
+      strikeWindup: map.strikeWindup,
+      // Stagger the first strikes so the opening seconds are survivable
+      strikeCooldown: 3.5 + rng.range(0, map.strikeInterval * 1.4),
     });
   }
   return monsters;
+}
+
+/** Cheap deterministic hash -> [0,1) used for strike timing variance. */
+function hash01(n: number): number {
+  const s = Math.sin(n * 12.9898 + 78.233) * 43758.5453;
+  return s - Math.floor(s);
 }
 
 export function stepSimulation(
@@ -839,10 +859,88 @@ function processShoves(state: SimulationState, inputsByPlayerId: Map<string, Pla
   }
 }
 
+function isStrikeableSlab(state: SimulationState, slabId: string | null): boolean {
+  if (!slabId || slabId === 'start_shore' || slabId === 'finish_shore') return false;
+  const def = state.map.slabs.find((s) => s.id === slabId);
+  return !!def && def.type !== 'checkpoint';
+}
+
+function findStrikeVictim(state: SimulationState, m: MonsterState): PlayerState | null {
+  let best: PlayerState | null = null;
+  let bestDist = STRIKE_HUNT_RANGE;
+  for (const p of state.players) {
+    if (p.status !== 'alive' || !p.grounded) continue;
+    if (!isStrikeableSlab(state, p.standingSlabId)) continue;
+    // One hunter per player at a time keeps it readable & fair
+    if (state.monsters.some((o) => o !== m && (o.mode === 'stalking' || o.mode === 'lunging') && o.targetPlayerId === p.id)) {
+      continue;
+    }
+    const d = Math.hypot(p.x - m.x, p.z - m.z);
+    if (d < bestDist) {
+      bestDist = d;
+      best = p;
+    }
+  }
+  return best;
+}
+
+function resolveMonsterStrike(state: SimulationState, m: MonsterState): void {
+  state.events.push({
+    type: 'monster_strike',
+    monsterId: m.id,
+    playerId: m.targetPlayerId ?? undefined,
+    x: m.strikeX,
+    y: m.strikeY,
+    z: m.strikeZ,
+  });
+
+  for (const p of state.players) {
+    if (p.status !== 'alive') continue;
+    const dx = p.x - m.strikeX;
+    const dz = p.z - m.strikeZ;
+    if (Math.hypot(dx, dz) > STRIKE_RADIUS) continue;
+    if (p.y > m.strikeY + STRIKE_DODGE_HEIGHT || p.y < m.strikeY - 1.2) continue;
+
+    // Knock the player away from the breaching monster
+    let kx = p.x - m.x;
+    let kz = p.z - m.z;
+    let kl = Math.hypot(kx, kz);
+    if (kl < 0.05) {
+      kx = dx;
+      kz = dz;
+      kl = Math.hypot(kx, kz);
+    }
+    if (kl < 0.05) {
+      kx = 0;
+      kz = 1;
+      kl = 1;
+    }
+    p.vx = (kx / kl) * STRIKE_KNOCKBACK;
+    p.vz = (kz / kl) * STRIKE_KNOCKBACK;
+    p.vy = STRIKE_LIFT;
+    p.grounded = false;
+    p.standingSlabId = null;
+    p.coyoteTimer = 0;
+    p.stunTimer = 0.55;
+
+    state.events.push({
+      type: 'monster_hit',
+      monsterId: m.id,
+      playerId: m.targetPlayerId ?? undefined,
+      targetId: p.id,
+      x: p.x,
+      y: p.y + 0.6,
+      z: p.z,
+    });
+  }
+}
+
 function updateMonsters(state: SimulationState, dt: number): void {
   const waveSpeedBoost = state.mode === 'last_survivor' ? 1 + state.wave * 0.14 : 1;
+  const canStrike = state.phase === 'playing' || state.phase === 'finishing';
 
-  for (const m of state.monsters) {
+  for (let mi = 0; mi < state.monsters.length; mi++) {
+    const m = state.monsters[mi];
     if (m.mode === 'patrol') {
       m.patrolPhase += m.patrolSpeed * waveSpeedBoost * dt;
       const targetX = m.homeX + Math.sin(m.patrolPhase) * m.patrolRadiusX;
@@ -856,6 +954,83 @@ function updateMonsters(state: SimulationState, dt: number): void {
       m.z = targetZ;
       m.y = -0.22 + Math.sin(m.patrolPhase * 2.5) * 0.05;
       m.jawOpen = Math.max(0, m.jawOpen - dt * 3);
+
+      if (canStrike) {
+        m.strikeCooldown -= dt * waveSpeedBoost;
+        if (m.strikeCooldown <= 0) {
+          const victim = findStrikeVictim(state, m);
+          if (victim) {
+            m.mode = 'stalking';
+            m.targetPlayerId = victim.id;
+            m.strikeWindup = Math.max(0.75, state.map.strikeWindup / Math.sqrt(waveSpeedBoost));
+            m.actionTimer = m.strikeWindup;
+            m.strikeX = victim.x;
+            m.strikeY = victim.y;
+            m.strikeZ = victim.z;
+            state.events.push({
+              type: 'monster_warn',
+              monsterId: m.id,
+              playerId: victim.id,
+              x: victim.x,
+              y: victim.y,
+              z: victim.z,
+            });
+          } else {
+            m.strikeCooldown = 0.6;
+          }
+        }
+      }
+    } else if (m.mode === 'stalking') {
+      m.actionTimer -= dt;
+      const target = state.players.find((p) => p.id === m.targetPlayerId);
+      if (!target || target.status !== 'alive' || !canStrike) {
+        m.mode = 'returning';
+        m.targetPlayerId = null;
+        m.actionTimer = 0.8;
+        m.strikeCooldown = 1.5;
+        continue;
+      }
+
+      // Zone tracks the victim until it locks for the final beat
+      if (m.actionTimer > STRIKE_LOCK_TIME && target.grounded && isStrikeableSlab(state, target.standingSlabId)) {
+        m.strikeX = target.x;
+        m.strikeY = target.y;
+        m.strikeZ = target.z;
+      }
+
+      // Circle in just beside the strike zone, dorsal ridge breaking the surface
+      const dx = m.strikeX - m.x;
+      const dz = m.strikeZ - m.z;
+      const dist = Math.hypot(dx, dz);
+      if (dist > 0.01) m.yaw = Math.atan2(dx, dz);
+      if (dist > 1.6) {
+        const step = Math.min(dist - 1.6, 11 * dt);
+        m.x += (dx / dist) * step;
+        m.z += (dz / dist) * step;
+      }
+      m.y = THREE_LERP(m.y, -0.04, Math.min(1, dt * 5));
+      m.jawOpen = Math.min(0.45, m.jawOpen + dt * 0.8);
+
+      if (m.actionTimer <= 0) {
+        m.mode = 'lunging';
+        m.actionTimer = 0.42;
+        m.jawOpen = 1;
+        resolveMonsterStrike(state, m);
+      }
+    } else if (m.mode === 'lunging') {
+      m.actionTimer -= dt;
+      const t = 1 - Math.max(0, m.actionTimer) / 0.42;
+      // Breach arc over the strike zone
+      m.x = THREE_LERP(m.x, m.strikeX, Math.min(1, dt * 9));
+      m.z = THREE_LERP(m.z, m.strikeZ, Math.min(1, dt * 9));
+      m.y = -0.1 + Math.sin(t * Math.PI) * 1.25;
+      m.jawOpen = Math.max(0, 1 - t * 1.6);
+      if (m.actionTimer <= 0) {
+        m.mode = 'returning';
+        m.targetPlayerId = null;
+        m.actionTimer = 1.1;
+        m.strikeCooldown = state.map.strikeInterval * (0.65 + hash01(state.tick + mi * 31) * 0.7);
+      }
     } else if (m.mode === 'surging') {
       m.actionTimer -= dt;
       const target = state.players.find((p) => p.id === m.targetPlayerId);

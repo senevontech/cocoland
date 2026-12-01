@@ -14,6 +14,17 @@ import { MonsterSystem } from '../engine/MonsterSystem';
 import { ParticleSystem } from '../engine/ParticleSystem';
 import { TextureFactory } from '../engine/TextureFactory';
 import { WorldRenderer } from '../engine/WorldRenderer';
+import { isTouchDevice, vibrate } from './TouchControls';
+
+interface StrikeMarker {
+  group: THREE.Group;
+  ring: THREE.Mesh;
+  fill: THREE.Mesh;
+  ringMat: THREE.MeshBasicMaterial;
+  fillMat: THREE.MeshBasicMaterial;
+}
+
+const STRIKE_MARKER_RADIUS = 1.45;
 
 export class GameEngine {
   public readonly renderer: THREE.WebGLRenderer;
@@ -27,6 +38,14 @@ export class GameEngine {
   private localPlayerId: string | null = null;
   private highQuality = true;
   private detachCamera: (() => void) | null = null;
+  private map: MapDefinition | null = null;
+  private mode: GameMode = 'race_survival';
+  private readonly strikeMarkers = new Map<string, StrikeMarker>();
+  private readonly markerRoot = new THREE.Group();
+  private landingRing!: THREE.Mesh;
+  private landingMat!: THREE.MeshBasicMaterial;
+  private readonly tmpDir = new THREE.Vector3();
+  public readonly isTouch = isTouchDevice();
 
   constructor(private readonly container: HTMLElement) {
     this.renderer = new THREE.WebGLRenderer({
@@ -51,6 +70,23 @@ export class GameEngine {
     this.particles = new ParticleSystem();
     this.scene.add(this.particles.mesh);
 
+    this.scene.add(this.markerRoot);
+    this.landingMat = new THREE.MeshBasicMaterial({
+      color: '#ffffff',
+      transparent: true,
+      opacity: 0.55,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+      toneMapped: false,
+      fog: false,
+    });
+    const landingGeo = new THREE.RingGeometry(0.22, 0.34, 32);
+    landingGeo.rotateX(-Math.PI / 2);
+    this.landingRing = new THREE.Mesh(landingGeo, this.landingMat);
+    this.landingRing.renderOrder = 5;
+    this.landingRing.visible = false;
+    this.scene.add(this.landingRing);
+
     window.addEventListener('resize', this.handleResize);
   }
 
@@ -66,7 +102,10 @@ export class GameEngine {
   }
 
   public requestPointerLock(): void {
-    this.renderer.domElement.requestPointerLock?.();
+    if (this.isTouch) return;
+    // Newer browsers return a Promise that rejects if lock isn't allowed right now
+    const result = this.renderer.domElement.requestPointerLock?.() as unknown as Promise<void> | undefined;
+    result?.catch?.(() => {});
   }
 
   public releasePointerLock(): void {
@@ -84,6 +123,8 @@ export class GameEngine {
   ): void {
     this.clearMatchScene();
     this.localPlayerId = localPlayerId;
+    this.map = map;
+    this.mode = mode;
 
     this.world = new WorldRenderer(this.scene, this.renderer, map, mode, this.highQuality);
     this.monsters = new MonsterSystem(monsters);
@@ -117,6 +158,15 @@ export class GameEngine {
       this.scene.remove(avatar.group);
     }
     this.avatars.clear();
+    for (const mk of this.strikeMarkers.values()) {
+      this.markerRoot.remove(mk.group);
+      mk.ring.geometry.dispose();
+      mk.fill.geometry.dispose();
+      mk.ringMat.dispose();
+      mk.fillMat.dispose();
+    }
+    this.strikeMarkers.clear();
+    this.landingRing.visible = false;
   }
 
   public updateScene(
@@ -155,11 +205,20 @@ export class GameEngine {
       this.monsters.sync(monsters, dt);
     }
 
+    this.syncStrikeMarkers(monsters);
+    this.updateLandingIndicator(localPlayer, slabs, startShoreSubmerged);
+
     this.processVisualEvents(events);
     this.particles.update(dt);
 
     if (players.length > 0) {
       this.cameraController.update(localPlayer, players, dt);
+    }
+
+    if (this.world) {
+      const cam = this.cameraController.camera;
+      cam.getWorldDirection(this.tmpDir);
+      this.world.followFocus(cam.position.x + this.tmpDir.x * 9, cam.position.z + this.tmpDir.z * 9, 20);
     }
 
     this.renderFrame();
@@ -171,9 +230,108 @@ export class GameEngine {
       const t = performance.now() * 0.00025;
       this.cameraController.camera.position.set(Math.sin(t) * 14, 7.5, 16 + Math.cos(t) * 6);
       this.cameraController.camera.lookAt(0, 0.5, 30);
+      this.world.followFocus(0, 26, 34);
     }
     this.particles.update(dt);
     this.renderFrame();
+  }
+
+  /** Pulsing red danger zones under telegraphed monster strikes. */
+  private syncStrikeMarkers(monsters: MonsterState[]): void {
+    const now = performance.now() * 0.001;
+    for (const m of monsters) {
+      let mk = this.strikeMarkers.get(m.id);
+      const active = m.mode === 'stalking' || m.mode === 'lunging';
+      if (!active) {
+        if (mk) mk.group.visible = false;
+        continue;
+      }
+      if (!mk) {
+        const ringMat = new THREE.MeshBasicMaterial({
+          color: '#ff3b30',
+          transparent: true,
+          opacity: 0.9,
+          depthWrite: false,
+          side: THREE.DoubleSide,
+          toneMapped: false,
+          fog: false,
+        });
+        const fillMat = new THREE.MeshBasicMaterial({
+          color: '#ff6b4a',
+          transparent: true,
+          opacity: 0.35,
+          depthWrite: false,
+          side: THREE.DoubleSide,
+          toneMapped: false,
+          fog: false,
+        });
+        const ringGeo = new THREE.RingGeometry(STRIKE_MARKER_RADIUS * 0.9, STRIKE_MARKER_RADIUS, 48);
+        ringGeo.rotateX(-Math.PI / 2);
+        const fillGeo = new THREE.CircleGeometry(STRIKE_MARKER_RADIUS * 0.9, 40);
+        fillGeo.rotateX(-Math.PI / 2);
+        const ring = new THREE.Mesh(ringGeo, ringMat);
+        const fill = new THREE.Mesh(fillGeo, fillMat);
+        ring.renderOrder = 6;
+        fill.renderOrder = 6;
+        const group = new THREE.Group();
+        group.add(ring, fill);
+        this.markerRoot.add(group);
+        mk = { group, ring, fill, ringMat, fillMat };
+        this.strikeMarkers.set(m.id, mk);
+      }
+      mk.group.visible = true;
+      mk.group.position.set(m.strikeX, m.strikeY + 0.04, m.strikeZ);
+      if (m.mode === 'stalking') {
+        const progress = 1 - Math.max(0, m.actionTimer) / Math.max(0.01, m.strikeWindup);
+        const locked = m.actionTimer < 0.5;
+        mk.fill.scale.setScalar(0.05 + progress * 0.95);
+        const pulse = 0.5 + 0.5 * Math.sin(now * (locked ? 30 : 12));
+        mk.ringMat.opacity = 0.55 + pulse * 0.45;
+        mk.fillMat.opacity = 0.22 + progress * 0.3;
+        mk.ringMat.color.set(locked ? '#ff1f1f' : '#ff8a3d');
+        mk.group.scale.setScalar(1 + (1 - progress) * 0.12);
+      } else {
+        mk.fill.scale.setScalar(1);
+        mk.ringMat.opacity *= 0.85;
+        mk.fillMat.opacity *= 0.85;
+      }
+    }
+  }
+
+  /** Blob marker under the local player while airborne: white over ground, red over water. */
+  private updateLandingIndicator(
+    local: PlayerState | undefined,
+    slabs: SlabRuntimeState[],
+    startShoreSubmerged: boolean
+  ): void {
+    const map = this.map;
+    if (!map || !local || local.status !== 'alive' || local.grounded) {
+      this.landingRing.visible = false;
+      return;
+    }
+    let surfaceY = -Infinity;
+    if (!startShoreSubmerged && local.z >= -map.startShoreDepth && local.z <= 2.2) {
+      surfaceY = map.shoreHeight;
+    }
+    if (this.mode !== 'last_survivor' && local.z >= map.courseLength - 2.2) {
+      surfaceY = Math.max(surfaceY, map.shoreHeight);
+    }
+    for (let i = 0; i < slabs.length; i++) {
+      const rt = slabs[i];
+      const def = map.slabs[i];
+      if (!def || rt.sinkPhase === 'sunk' || rt.y <= 0.08) continue;
+      if (Math.abs(local.x - rt.x) <= def.width * 0.5 + 0.1 && Math.abs(local.z - rt.z) <= def.depth * 0.5 + 0.1) {
+        if (rt.y <= local.y + 0.2) surfaceY = Math.max(surfaceY, rt.y);
+      }
+    }
+    const overWater = surfaceY === -Infinity;
+    const y = overWater ? 0.03 : surfaceY + 0.03;
+    const height = Math.max(0, local.y - y);
+    this.landingRing.visible = true;
+    this.landingRing.position.set(local.x, y, local.z);
+    this.landingRing.scale.setScalar(1 + Math.min(2.2, height * 0.9));
+    this.landingMat.color.set(overWater ? '#ff4d4d' : '#ffffff');
+    this.landingMat.opacity = overWater ? 0.85 : 0.6;
   }
 
   private renderFrame(): void {
@@ -196,7 +354,30 @@ export class GameEngine {
           SoundEngine.playSplash();
           this.world?.water.addSplashRipple(ev.x, ev.z, 1.35);
           this.particles.emitSplash(ev.x, 0, ev.z, 34, 1.25);
-          if (isLocal) this.cameraController.triggerShake(0.32);
+          if (isLocal) {
+            this.cameraController.triggerShake(0.32);
+            vibrate([60, 40, 140]);
+          }
+          break;
+        case 'monster_warn':
+          this.world?.water.addSplashRipple(ev.x, ev.z, 0.55);
+          if (ev.playerId === this.localPlayerId) {
+            SoundEngine.playGrowl();
+            vibrate(25);
+          }
+          break;
+        case 'monster_strike': {
+          const cam = this.cameraController.camera.position;
+          if (Math.hypot(cam.x - ev.x, cam.z - ev.z) < 22) SoundEngine.playStrike();
+          this.world?.water.addSplashRipple(ev.x, ev.z, 1.5);
+          this.particles.emitSplash(ev.x, Math.max(0, ev.y - 0.2), ev.z, 40, 1.4);
+          break;
+        }
+        case 'monster_hit':
+          if (ev.targetId === this.localPlayerId) {
+            this.cameraController.triggerShake(0.5);
+            vibrate([90, 30, 60]);
+          }
           break;
         case 'chomp':
           SoundEngine.playMonsterChomp();

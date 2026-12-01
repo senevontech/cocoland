@@ -17,7 +17,7 @@ export class CameraController {
   private mouseSensitivity = 0.0022;
 
   constructor(aspect: number) {
-    this.camera = new THREE.PerspectiveCamera(68, aspect, 0.1, 280);
+    this.camera = new THREE.PerspectiveCamera(aspect < 1 ? 82 : 68, aspect, 0.1, 280);
   }
 
   public attach(domElement: HTMLElement, onModeChanged?: (mode: CameraViewMode) => void): () => void {
@@ -51,6 +51,16 @@ export class CameraController {
       document.removeEventListener('pointerlockchange', onPointerLockChange);
       window.removeEventListener('keydown', onKeyDown);
     };
+  }
+
+  /** Touch-drag look input (radians). */
+  public addLookDelta(dYaw: number, dPitch: number): void {
+    this.yaw -= dYaw;
+    this.pitch = Math.max(-1.15, Math.min(1.05, this.pitch - dPitch));
+  }
+
+  public cycleSpectator(dir: number): void {
+    this.spectatorIndex = Math.max(0, this.spectatorIndex + dir);
   }
 
   public toggleViewMode(): CameraViewMode {
@@ -117,6 +127,8 @@ export class CameraController {
 
   public resize(aspect: number): void {
     this.camera.aspect = aspect;
+    // Widen vertical FOV on portrait screens so the next slab stays in view
+    this.camera.fov = aspect < 1 ? 82 : 68;
     this.camera.updateProjectionMatrix();
   }
 }

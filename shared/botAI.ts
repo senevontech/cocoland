@@ -51,16 +51,40 @@ export class BotController {
     }
 
     // Choose target point (either Finish Shore or best next safe slab)
-    const target = this.pickTargetPoint(state, bot, mem, maxJumpReach, difficulty);
+    // Mid-air: commit to the slab chosen at takeoff instead of retargeting further ahead
+    const target =
+      (!bot.grounded && this.lockedTarget(state, mem)) ||
+      this.pickTargetPoint(state, bot, mem, maxJumpReach, difficulty);
     const dx = target.x - bot.x;
     const dz = target.z - bot.z;
     const distToTarget = Math.hypot(dx, dz);
 
     const desiredYaw = Math.atan2(dx, dz);
-    const sprint = difficulty !== 'easy' || distToTarget > 3.5;
+    // Sprint only when the leap actually needs it; otherwise we overshoot small slabs
+    const sprint = bot.grounded
+      ? distToTarget > (difficulty === 'easy' ? 5.6 : 5.2)
+      : distToTarget > 2.6;
+    const overTarget =
+      !bot.grounded &&
+      Math.abs(dx) < Math.max(0.2, target.halfW - 0.35) &&
+      Math.abs(dz) < Math.max(0.2, target.halfD - 0.35);
 
     // Determine whether bot needs to jump now
     let shouldJump = false;
+
+    // Dodge telegraphed monster strikes by hopping over the breach
+    if (bot.grounded) {
+      const reaction = difficulty === 'hard' ? 0.55 : difficulty === 'normal' ? 0.42 : 0.26;
+      for (const m of state.monsters) {
+        if (m.mode !== 'stalking') continue;
+        if (Math.hypot(bot.x - m.strikeX, bot.z - m.strikeZ) > 1.9) continue;
+        if (m.actionTimer < reaction && m.actionTimer > 0.08) {
+          // Easy bots sometimes freeze up
+          if (difficulty !== 'easy' || Math.sin(mem.wobblePhase * 5.1) > -0.3) shouldJump = true;
+        }
+      }
+    }
+
     if (bot.grounded) {
       if (bot.standingSlabId === 'start_shore') {
         // Near front lip of start shore (z ~ 1.8..2.2)
@@ -74,7 +98,11 @@ export class BotController {
           const curDef = state.map.slabs[currentIdx];
 
           // Panic-jump if standing on a warning sinking slab!
-          if (curRt.sinkPhase === 'warning' && curRt.sinkTimer < 0.75) {
+          if (curRt.sinkPhase === 'warning' && curRt.sinkTimer < 0.55) {
+            shouldJump = true;
+          }
+          // Tide stone dipping toward the waterline — bail out
+          if (curDef.moveAxis === 'y' && curRt.vy < 0 && curRt.y < 0.42) {
             shouldJump = true;
           }
 
@@ -134,7 +162,7 @@ export class BotController {
     }
 
     // In camera-relative space where yaw = desiredYaw, moveZ=1 drives directly toward target
-    const moveZ = distToTarget > 0.25 ? 1 : 0;
+    const moveZ = distToTarget > 0.25 && !overTarget ? 1 : 0;
 
     return {
       seq: mem.seq,
@@ -145,6 +173,19 @@ export class BotController {
       sprint,
       shove,
     };
+  }
+
+  private lockedTarget(
+    state: SimulationState,
+    mem: BotMemory
+  ): { id: string; x: number; z: number; halfW: number; halfD: number } | null {
+    if (!mem.targetSlabId) return null;
+    const idx = state.slabs.findIndex((s) => s.id === mem.targetSlabId);
+    if (idx < 0) return null;
+    const rt = state.slabs[idx];
+    if (rt.sinkPhase === 'sunk' || rt.y < 0.12) return null;
+    const def = state.map.slabs[idx];
+    return { id: rt.id, x: rt.x, z: rt.z, halfW: def.width * 0.5, halfD: def.depth * 0.5 };
   }
 
   private estimateGapToTarget(
@@ -165,6 +206,7 @@ export class BotController {
   ): { id: string; x: number; z: number; halfW: number; halfD: number } {
     // If near finish shore in non-last-survivor modes, go straight to finish!
     if (state.mode !== 'last_survivor' && bot.z >= state.map.courseLength - 8.2) {
+      mem.targetSlabId = null;
       return {
         id: 'finish_shore',
         x: Math.max(-6, Math.min(6, bot.x)),
@@ -200,7 +242,10 @@ export class BotController {
           };
         }
       }
-      if (bestSlab) return bestSlab;
+      if (bestSlab) {
+        mem.targetSlabId = bestSlab.id;
+        return bestSlab;
+      }
     }
 
     // Crossing modes: find best forward slab within reachable distance
@@ -227,15 +272,22 @@ export class BotController {
       if (def.type === 'checkpoint') score += 6.0;
       if (def.type === 'solid') score += 1.5;
       if (rt.sinkPhase === 'warning') score -= 18;
+      if (def.moveAxis === 'y') {
+        // Tide stones: only worth it while high and rising
+        if (rt.y < 0.45) score -= 25;
+        else if (rt.vy < 0 && difficulty !== 'easy') score -= 8;
+      }
       if (difficulty === 'easy') {
         score += Math.sin(mem.wobblePhase + i) * 1.5;
       }
 
       if (!best || score > best.score) {
+        // Lead moving rafts by roughly half a jump's airtime
+        const lead = difficulty === 'easy' ? 0.25 : 0.5;
         best = {
           id: rt.id,
-          x: rt.x,
-          z: rt.z,
+          x: rt.x + rt.vx * lead,
+          z: rt.z + rt.vz * lead,
           halfW: def.width * 0.5,
           halfD: def.depth * 0.5,
           score,

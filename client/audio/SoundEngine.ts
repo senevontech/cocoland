@@ -36,6 +36,67 @@ class SoundEngineImpl {
     osc.stop(now + 0.17);
   }
 
+  /** Low bubbling growl when a monster starts stalking you. */
+  public playGrowl(): void {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const lfo = ctx.createOscillator();
+    const lfoGain = ctx.createGain();
+    const gain = ctx.createGain();
+    const filter = ctx.createBiquadFilter();
+    osc.type = 'sawtooth';
+    osc.frequency.setValueAtTime(62, now);
+    osc.frequency.linearRampToValueAtTime(48, now + 0.9);
+    lfo.frequency.setValueAtTime(11, now);
+    lfoGain.gain.setValueAtTime(14, now);
+    lfo.connect(lfoGain).connect(osc.frequency);
+    filter.type = 'lowpass';
+    filter.frequency.setValueAtTime(420, now);
+    gain.gain.setValueAtTime(0.0001, now);
+    gain.gain.exponentialRampToValueAtTime(0.16, now + 0.18);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.95);
+    osc.connect(filter).connect(gain).connect(ctx.destination);
+    osc.start(now);
+    lfo.start(now);
+    osc.stop(now + 1.0);
+    lfo.stop(now + 1.0);
+  }
+
+  /** Heavy breach thump + water burst when a monster strikes. */
+  public playStrike(): void {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(140, now);
+    osc.frequency.exponentialRampToValueAtTime(38, now + 0.3);
+    gain.gain.setValueAtTime(0.32, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.35);
+    osc.connect(gain).connect(ctx.destination);
+    osc.start(now);
+    osc.stop(now + 0.36);
+
+    const len = Math.floor(ctx.sampleRate * 0.4);
+    const buf = ctx.createBuffer(1, len, ctx.sampleRate);
+    const data = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) data[i] = (Math.random() * 2 - 1) * (1 - i / len);
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    const bp = ctx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.frequency.setValueAtTime(900, now);
+    bp.Q.setValueAtTime(0.7, now);
+    const ng = ctx.createGain();
+    ng.gain.setValueAtTime(0.22, now);
+    ng.gain.exponentialRampToValueAtTime(0.001, now + 0.4);
+    src.connect(bp).connect(ng).connect(ctx.destination);
+    src.start(now);
+  }
+
   public playLand(): void {
     const ctx = this.ensureContext();
     if (!ctx) return;

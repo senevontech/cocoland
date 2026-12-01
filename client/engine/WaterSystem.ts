@@ -1,8 +1,8 @@
 import * as THREE from 'three';
 import type { SlabRuntimeState, SlabDefinition } from '@shared/types';
 
-const MAX_RIPPLES = 8;
-const MAX_SLAB_FOAM = 28;
+const MAX_RIPPLES = 12;
+const MAX_SLAB_FOAM = 40;
 
 export class WaterSystem {
   public readonly mesh: THREE.Mesh;

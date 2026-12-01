@@ -1,4 +1,5 @@
 import type { PlayerInput } from '@shared/types';
+import { touchState } from './TouchControls';
 
 export class InputCollector {
   private readonly keys = new Set<string>();
@@ -7,13 +8,17 @@ export class InputCollector {
   private seq = 0;
   private cleanupFns: Array<() => void> = [];
 
-  public scoreboardVisible = false;
+  private keyboardScoreboard = false;
+
+  public get scoreboardVisible(): boolean {
+    return this.keyboardScoreboard || touchState.scoreboard;
+  }
 
   public attach(canvas: HTMLElement): () => void {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.code === 'Tab') {
         e.preventDefault();
-        this.scoreboardVisible = true;
+        this.keyboardScoreboard = true;
         return;
       }
       if (e.code === 'Space') {
@@ -31,7 +36,7 @@ export class InputCollector {
     const onKeyUp = (e: KeyboardEvent) => {
       if (e.code === 'Tab') {
         e.preventDefault();
-        this.scoreboardVisible = false;
+        this.keyboardScoreboard = false;
       }
       this.keys.delete(e.code);
     };
@@ -44,7 +49,7 @@ export class InputCollector {
 
     const onBlur = () => {
       this.keys.clear();
-      this.scoreboardVisible = false;
+      this.keyboardScoreboard = false;
     };
 
     window.addEventListener('keydown', onKeyDown);
@@ -75,12 +80,22 @@ export class InputCollector {
     if (this.keys.has('KeyD')) moveX += 1;
     if (this.keys.has('KeyA')) moveX -= 1;
 
-    const jump = this.jumpQueued || this.keys.has('Space');
-    const shove = this.shoveQueued;
+    let touchSprint = false;
+    if (touchState.active) {
+      moveX += touchState.moveX;
+      moveZ += touchState.moveZ;
+      const mag = Math.hypot(touchState.moveX, touchState.moveZ);
+      touchSprint = touchState.sprintToggle || mag > 0.92;
+    }
+
+    const jump = this.jumpQueued || this.keys.has('Space') || touchState.jumpQueued;
+    const shove = this.shoveQueued || touchState.shoveQueued;
     this.jumpQueued = false;
     this.shoveQueued = false;
+    touchState.jumpQueued = false;
+    touchState.shoveQueued = false;
 
-    const sprint = this.keys.has('ShiftLeft') || this.keys.has('ShiftRight');
+    const sprint = this.keys.has('ShiftLeft') || this.keys.has('ShiftRight') || touchSprint;
 
     return {
       seq: this.seq,

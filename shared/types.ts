@@ -39,7 +39,7 @@ export interface SlabDefinition {
   /** Checkpoint index (1..N) for 'checkpoint' slabs */
   checkpointIndex?: number;
   /** Visual material hint */
-  style?: 'stone' | 'wood' | 'sandbar' | 'ruin';
+  style?: 'stone' | 'wood' | 'sandbar' | 'ruin' | 'tide';
 }
 
 export interface MapDefinition {
@@ -54,6 +54,10 @@ export interface MapDefinition {
   shoreHeight: number;
   slabs: SlabDefinition[];
   monsterCount: number;
+  /** Average seconds between monster strikes per monster (lower = more aggressive) */
+  strikeInterval: number;
+  /** Telegraph time (seconds) a monster stalks before breaching */
+  strikeWindup: number;
 }
 
 export interface SlabRuntimeState {
@@ -84,10 +88,17 @@ export interface MonsterState {
   patrolRadiusZ: number;
   patrolSpeed: number;
   patrolPhase: number;
-  mode: 'patrol' | 'surging' | 'chomping' | 'returning';
+  mode: 'patrol' | 'surging' | 'chomping' | 'returning' | 'stalking' | 'lunging';
   targetPlayerId: string | null;
   actionTimer: number;
   jawOpen: number; // 0..1
+  /** Telegraphed strike zone (valid while stalking / lunging) */
+  strikeX: number;
+  strikeY: number;
+  strikeZ: number;
+  /** Total windup of the current stalk (for telegraph progress) */
+  strikeWindup: number;
+  strikeCooldown: number;
 }
 
 export interface PlayerState {
@@ -135,7 +146,10 @@ export type SimEventType =
   | 'respawn'
   | 'finish'
   | 'slab_warn'
-  | 'slab_sink';
+  | 'slab_sink'
+  | 'monster_warn'
+  | 'monster_strike'
+  | 'monster_hit';
 
 export interface SimEvent {
   type: SimEventType;

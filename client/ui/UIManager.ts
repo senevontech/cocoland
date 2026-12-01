@@ -8,6 +8,10 @@ import type {
   SimulationState,
 } from '@shared/types';
 import type { CameraViewMode } from '../engine/CameraController';
+import { isTouchDevice } from '../game/TouchControls';
+
+/** Online play needs the WebSocket server; static builds hide it unless VITE_ENABLE_ONLINE=true. */
+const ONLINE_ENABLED = import.meta.env.DEV || import.meta.env.VITE_ENABLE_ONLINE === 'true';
 
 export const AVATAR_COLORS = [
   '#38bdf8',
@@ -82,7 +86,8 @@ export class UIManager {
   private bannerExpiry = 0;
 
   private muted = false;
-  private highQuality = true;
+  private readonly touchMode = isTouchDevice();
+  private highQuality = !this.touchMode;
   private cameraMode: CameraViewMode = 'third';
 
   private hudEls: {
@@ -95,6 +100,8 @@ export class UIManager {
     camBadge?: HTMLElement;
     lockPrompt?: HTMLElement;
     scoreboard?: HTMLElement;
+    danger?: HTMLElement;
+    dangerText?: HTMLElement;
   } = {};
 
   constructor(
@@ -102,6 +109,10 @@ export class UIManager {
     private readonly handlers: UIHandlers
   ) {
     this.renderMenu();
+  }
+
+  public get currentScreen(): 'menu' | 'lobby' | 'hud' | 'results' {
+    return this.screen;
   }
 
   public setError(message: string): void {
@@ -297,7 +308,7 @@ export class UIManager {
             </div>
           </div>
 
-          <div class="grid-2">
+          <div class="${ONLINE_ENABLED ? 'grid-2' : ''}">
             <div class="card">
               <h3>Offline Multiplayer (vs AI Bots)</h3>
               <p style="margin:0 0 12px; font-size:0.86rem; color:#cbd5e1;">
@@ -306,6 +317,7 @@ export class UIManager {
               <button id="btn-play-offline" class="btn btn-primary" style="width:100%;">Start Offline Match</button>
             </div>
 
+            ${ONLINE_ENABLED ? `
             <div class="card">
               <h3>Online Multiplayer (Up to 8 Players)</h3>
               <div class="btn-row" style="margin-bottom:10px;">
@@ -317,6 +329,7 @@ export class UIManager {
                 <button id="btn-join-room" class="btn">Join</button>
               </div>
             </div>
+            ` : ''}
           </div>
 
           ${this.errorMessage ? `<div class="error-toast">${this.esc(this.errorMessage)}</div>` : ''}
@@ -535,7 +548,8 @@ export class UIManager {
 
   private renderHudSkeleton(): void {
     this.root.innerHTML = `
-      <div class="hud-layer">
+      <div class="danger-vignette" id="hud-danger"></div>
+      <div class="hud-layer ${this.touchMode ? 'touch-hud' : ''}">
         <div class="hud-top">
           <div class="hud-chip" id="hud-mode">Loading...</div>
           <div class="hud-progress-wrap">
@@ -554,19 +568,29 @@ export class UIManager {
 
         <div class="hud-center">
           <div id="hud-banner-area"></div>
-          <button id="hud-lock" class="lock-prompt">Click to Lock Mouse & Play</button>
-          <div class="crosshair"></div>
+          <div class="danger-text" id="hud-danger-text"></div>
+          ${this.touchMode ? '' : '<button id="hud-lock" class="lock-prompt">Click to Lock Mouse & Play</button>'}
+          ${this.touchMode ? '' : '<div class="crosshair"></div>'}
         </div>
 
         <div class="hud-bottom">
-          <div class="controls-strip">
+          ${
+            this.touchMode
+              ? ''
+              : `<div class="controls-strip">
             <strong>WASD</strong> Move · <strong>Space</strong> Jump · <strong>Shift</strong> Sprint ·
-            <strong>E / Click</strong> Shove · <strong>V</strong> 1st/3rd Person · <strong>Tab</strong> Scores
-          </div>
-          <div style="display:flex; gap:8px;" class="interactive">
+            <strong>E / Click</strong> Shove · <strong>V</strong> 1st/3rd Person · <strong>Tab</strong> Scores<br/>
+            <span class="tip"><b class="tip-red">Red ring</b> = monster strike: move out or jump! · <b class="tip-teal">Glowing stones</b> dive under the water</span>
+          </div>`
+          }
+          ${
+            this.touchMode
+              ? ''
+              : `<div style="display:flex; gap:8px;" class="interactive">
             <div class="hud-chip" id="hud-shove">Shove: Ready</div>
             <button id="hud-cam" class="btn btn-sm">${this.cameraMode === 'first' ? '1st Person [V]' : '3rd Person [V]'}</button>
-          </div>
+          </div>`
+          }
         </div>
       </div>
       <div id="hud-scoreboard" class="scoreboard-modal" style="display:none;"></div>
@@ -580,8 +604,10 @@ export class UIManager {
       bannerArea: this.root.querySelector('#hud-banner-area') as HTMLElement,
       shoveStatus: this.root.querySelector('#hud-shove') as HTMLElement,
       camBadge: this.root.querySelector('#hud-cam') as HTMLElement,
-      lockPrompt: this.root.querySelector('#hud-lock') as HTMLElement,
+      lockPrompt: (this.root.querySelector('#hud-lock') as HTMLElement) ?? undefined,
       scoreboard: this.root.querySelector('#hud-scoreboard') as HTMLElement,
+      danger: this.root.querySelector('#hud-danger') as HTMLElement,
+      dangerText: this.root.querySelector('#hud-danger-text') as HTMLElement,
     };
 
     this.hudEls.lockPrompt?.addEventListener('click', () => {
@@ -648,6 +674,25 @@ export class UIManager {
       this.hudEls.lockPrompt.style.display = pointerLocked ? 'none' : 'inline-block';
     }
 
+    // Danger vignette while standing inside a telegraphed monster strike
+    if (this.hudEls.danger && this.hudEls.dangerText) {
+      let danger = 0;
+      let locked = false;
+      if (local && local.status === 'alive') {
+        for (const m of state.monsters) {
+          if (m.mode !== 'stalking') continue;
+          const d = Math.hypot(local.x - m.strikeX, local.z - m.strikeZ);
+          if (d > 1.8) continue;
+          const progress = 1 - Math.max(0, m.actionTimer) / Math.max(0.01, m.strikeWindup);
+          danger = Math.max(danger, 0.35 + progress * 0.65);
+          if (m.actionTimer < 0.5) locked = true;
+        }
+      }
+      this.hudEls.danger.style.opacity = danger.toFixed(2);
+      this.hudEls.dangerText.textContent = danger > 0 ? (locked ? 'JUMP!' : 'MONSTER BELOW — MOVE!') : '';
+      this.hudEls.dangerText.classList.toggle('locked', locked);
+    }
+
     if (this.hudEls.bannerArea) {
       const now = performance.now();
       if (state.phase === 'countdown') {
@@ -658,7 +703,7 @@ export class UIManager {
       } else if (local?.status === 'respawning') {
         this.hudEls.bannerArea.innerHTML = `<div class="banner danger">CAUGHT! Respawning in ${local.respawnTimer.toFixed(1)}s...</div>`;
       } else if (local?.status === 'eliminated') {
-        this.hudEls.bannerArea.innerHTML = `<div class="banner danger">ELIMINATED — Spectating (← / →)</div>`;
+        this.hudEls.bannerArea.innerHTML = `<div class="banner danger">ELIMINATED — Spectating ${this.touchMode ? "(tap NEXT)" : "(← / →)"}</div>`;
       } else if (state.mode === 'last_survivor' && state.wave === 0) {
         this.hudEls.bannerArea.innerHTML = `<div class="banner">GET ONTO THE SLABS! Start shore sinks in ${Math.ceil(state.waveTimer)}s</div>`;
       } else {

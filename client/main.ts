@@ -5,7 +5,10 @@ import { SoundEngine } from './audio/SoundEngine';
 import { GameEngine } from './game/GameEngine';
 import { LocalSession, type LocalMatchOptions } from './game/LocalSession';
 import { OnlineSession } from './game/OnlineSession';
+import { isTouchDevice, TouchControls } from './game/TouchControls';
 import { UIManager } from './ui/UIManager';
+import type { SimulationState } from '@shared/types';
+import { SHOVE_COOLDOWN } from '@shared/simulation';
 
 const viewport = document.getElementById('viewport')!;
 const uiRoot = document.getElementById('ui-root')!;
@@ -15,8 +18,40 @@ let localSession: LocalSession | null = null;
 let onlineSession: OnlineSession | null = null;
 let lastOfflineOpts: LocalMatchOptions | null = null;
 let menuBackdropActive = true;
-let highQuality = true;
+const touchMode = isTouchDevice();
+let highQuality = !touchMode;
+engine.applyQuality(highQuality);
 let onlineLocalPlayerId: string | null = null;
+let touchControls: TouchControls | null = null;
+
+/** Phones: go fullscreen + landscape on the first in-game tap (needs a user gesture). */
+function enterMobileFullscreen(): void {
+  if (!touchMode) return;
+  const el = document.documentElement as HTMLElement & { webkitRequestFullscreen?: () => void };
+  try {
+    if (!document.fullscreenElement) {
+      const req = el.requestFullscreen?.bind(el) ?? el.webkitRequestFullscreen?.bind(el);
+      const result = req?.() as Promise<void> | undefined;
+      result
+        ?.then(() => (screen.orientation as ScreenOrientation & { lock?: (o: string) => Promise<void> })?.lock?.('landscape'))
+        .catch(() => {});
+    }
+  } catch {
+    /* fullscreen not available (e.g. iOS Safari) */
+  }
+}
+
+function hudUpdate(state: SimulationState, localId: string, scoreboardOpen: boolean): void {
+  ui.updateHud(state, localId, scoreboardOpen, engine.cameraController.pointerLocked);
+  if (touchControls) {
+    const local = state.players.find((p) => p.id === localId);
+    touchControls.updateStatus(
+      local ? local.shoveCooldown / SHOVE_COOLDOWN : 0,
+      state.mode !== 'coop',
+      !local || local.status === 'eliminated' || local.status === 'finished'
+    );
+  }
+}
 
 function loadMenuBackdrop(): void {
   const previewMap = getMapDefinition('emerald_lagoon', 101);
@@ -33,6 +68,13 @@ function backdropLoop(now: number): void {
   if (menuBackdropActive && !localSession) {
     engine.renderIdleBackdrop(dt);
   }
+  if (touchControls) {
+    const inGame = ui.currentScreen === 'hud';
+    if (inGame !== touchControls.isVisible) {
+      if (inGame) touchControls.show();
+      else touchControls.hide();
+    }
+  }
 }
 requestAnimationFrame(backdropLoop);
 
@@ -47,15 +89,14 @@ function stopActiveMatches(): void {
 const ui = new UIManager(uiRoot, {
   onStartOffline: (opts) => {
     SoundEngine.unlock();
+    enterMobileFullscreen();
     stopActiveMatches();
     menuBackdropActive = false;
     lastOfflineOpts = opts;
     ui.showHud();
 
     localSession = new LocalSession(engine, opts, {
-      onHudUpdate: (state, localId, scoreboardOpen) => {
-        ui.updateHud(state, localId, scoreboardOpen, engine.cameraController.pointerLocked);
-      },
+      onHudUpdate: hudUpdate,
       onBanner: (text, tone, ms) => ui.showBanner(text, tone, ms),
       onMatchEnd: (winnerId, coopSuccess, reason, rankings) => {
         ui.showResults(winnerId, coopSuccess, reason, rankings, false);
@@ -107,6 +148,7 @@ const ui = new UIManager(uiRoot, {
 
   onStartOnlineMatch: () => {
     SoundEngine.unlock();
+    enterMobileFullscreen();
     onlineSession?.startMatch();
   },
 
@@ -124,6 +166,7 @@ const ui = new UIManager(uiRoot, {
   },
 
   onPlayAgain: () => {
+    enterMobileFullscreen();
     if (onlineSession && onlineSession.getLobby()) {
       onlineSession.stopRenderLoop();
       loadMenuBackdrop();
@@ -137,9 +180,7 @@ const ui = new UIManager(uiRoot, {
       menuBackdropActive = false;
       ui.showHud();
       localSession = new LocalSession(engine, lastOfflineOpts, {
-        onHudUpdate: (state, localId, scoreboardOpen) => {
-          ui.updateHud(state, localId, scoreboardOpen, engine.cameraController.pointerLocked);
-        },
+        onHudUpdate: hudUpdate,
         onBanner: (text, tone, ms) => ui.showBanner(text, tone, ms),
         onMatchEnd: (winnerId, coopSuccess, reason, rankings) => {
           ui.showResults(winnerId, coopSuccess, reason, rankings, false);
@@ -176,6 +217,13 @@ engine.attachCameraControls((mode) => {
   ui.setCameraMode(mode);
 });
 
+if (touchMode) {
+  document.body.classList.add('touch-device');
+  touchControls = new TouchControls(engine.cameraController, () => {
+    ui.setCameraMode(engine.cameraController.toggleViewMode());
+  });
+}
+
 async function ensureOnlineConnected(): Promise<OnlineSession> {
   if (!onlineSession) {
     onlineSession = new OnlineSession(engine, {
@@ -198,9 +246,7 @@ async function ensureOnlineConnected(): Promise<OnlineSession> {
         ui.showHud();
         engine.requestPointerLock();
       },
-      onHudUpdate: (state, localId, scoreboardOpen) => {
-        ui.updateHud(state, localId, scoreboardOpen, engine.cameraController.pointerLocked);
-      },
+      onHudUpdate: hudUpdate,
       onBanner: (text, tone, ms) => ui.showBanner(text, tone, ms),
       onMatchEnd: (winnerId, coopSuccess, reason, rankings) => {
         ui.showResults(winnerId, coopSuccess, reason, rankings, true);

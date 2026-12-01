@@ -255,7 +255,13 @@ export class MonsterSystem {
       while (diff < -Math.PI) diff += Math.PI * 2;
       rig.root.rotation.y += diff * Math.min(1, dt * 14);
 
-      const speedFactor = m.mode === 'surging' ? 15 : 5.5;
+      // Nose up while breaching out of the water
+      rig.root.rotation.order = 'YXZ';
+      const targetPitch = m.mode === 'lunging' ? -0.6 : m.mode === 'stalking' ? -0.08 : 0;
+      rig.root.rotation.x += (targetPitch - rig.root.rotation.x) * Math.min(1, dt * 10);
+
+      const speedFactor =
+        m.mode === 'surging' || m.mode === 'lunging' ? 15 : m.mode === 'stalking' ? 9.5 : 5.5;
       // Traveling S-wave down the 3 tail segments
       rig.tailSegs.forEach((seg, idx) => {
         seg.rotation.y = Math.sin(this.swimTime * speedFactor + m.patrolPhase - idx * 0.85) * (0.28 + idx * 0.1);

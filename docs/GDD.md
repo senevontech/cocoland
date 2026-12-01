@@ -20,6 +20,16 @@ Players can seamlessly toggle between **First-Person** and **Third-Person** 3D p
 | `Tab` | Hold to view live scoreboard & player statuses |
 | `Esc` | Release pointer lock / open pause menu |
 
+### Touch Controls (phones & tablets — auto-detected)
+| Input | Action |
+| :--- | :--- |
+| Left half of screen | Floating analog joystick (push to the rim to auto-sprint) |
+| Right half of screen | Drag to look / steer camera |
+| `JUMP` / `SHOVE` / `SPRINT` buttons | Jump, shove (cooldown fill), sprint toggle |
+| `CAM` / `SCORES` / `NEXT ▶` | 1st/3rd person, hold for standings, cycle spectator |
+
+Touch devices default to Balanced graphics, enter fullscreen/landscape on match start, and get haptic feedback on strikes and catches.
+
 ### Switchable 1st/3rd Person Camera
 - **First-Person**: Eye-level camera at the avatar's head; hides the local player's head mesh so the view is unobstructed while keeping feet/hands/shove animation visible when looking down. Ideal for precision slab landing.
 - **Third-Person**: Smooth spring-arm follow camera behind and slightly above the avatar with terrain/shoreline clamping so the camera never clips underwater or inside shores. Ideal for spatial awareness against rivals and shoves.
@@ -59,6 +69,7 @@ All four modes are selectable in both **Offline (vs AI Bots)** and **Online Mult
 - **Solid Stone Slabs**: Stable mossy granite slabs of varying sizes and elevations.
 - **Moving Driftwood Rafts**: Timber/log slabs gliding along predictable sinusoidal paths across wide water channels (imparting platform velocity to standing players).
 - **Sinking / Tilting Slabs**: Cracked weathered slabs that tremble, tilt, and sink beneath the surface 1.4s after a player lands on them, then resurface 3.0s later.
+- **Tide Stones**: Algae-slick columns that bob up and down and periodically dip *below the waterline*. Their rune band glows teal when safe and flashes red while diving.
 - **Checkpoint Islands**: Larger mid-lake rocky sandbars with a lantern/totem that activates when stepped on (used in Respawn Rush and Co-op Crossing).
 
 ### Selectable Maps
@@ -73,6 +84,7 @@ All four modes are selectable in both **Offline (vs AI Bots)** and **Online Mult
 
 - **Patrolling Presence**: 4–6 large aquatic monsters (armored crocodile/leviathan silhouettes with protruding dorsal ridges, glowing eyes, and water wake ripples) patrol lanes between slabs.
 - **Instant Water Detection**: Water sits at `y = 0`. The moment any player's feet drop to `y <= 0.05` while not supported by a slab, a **Water Splash Event** triggers.
+- **Monster Strikes**: Monsters hunt players standing on lake slabs (never shores or checkpoint islands). A pulsing ring marks the strike zone and tracks the victim, then locks for the final 0.5s (turns red, screen vignette + "JUMP!"). On the breach, anyone in the zone who hasn't moved out or jumped is knocked off the slab. Strike frequency and wind-up time scale with the map (Emerald 7.5s / 1.25s → Rapids 4.6s / 0.95s).
 - **Immediate Summon & Catch**:
   - No swimming is permitted.
   - Upon splash, the nearest lake monster snaps toward the player at high surge speed (or erupts right underneath within `0.45s–0.6s`), lunging with open jaws, splashing particles, camera shake, and a monstrous chomp sound.

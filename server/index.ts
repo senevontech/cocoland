@@ -20,9 +20,8 @@ const MIME_TYPES: Record<string, string> = {
 
 function resolveClientDist(): string | null {
   const candidates = [
-    path.resolve(process.cwd(), 'dist/client'),
-    path.resolve(__dirname, '../../dist/client'),
-    path.resolve(__dirname, '../../../dist/client'),
+    path.resolve(process.cwd(), 'dist'),
+    path.resolve(__dirname, '../../dist'),
   ];
   for (const c of candidates) {
     if (fs.existsSync(path.join(c, 'index.html'))) return c;
