@@ -8,6 +8,11 @@ import {
   MONSTER_DAMAGE,
   PLAYER_MAX_HEALTH,
   stepSimulation,
+  SWIM_SPEED,
+  TALLMAN_GRAB_TIME,
+  TALLMAN_HOLD_TIME,
+  TALLMEN_RULES,
+  tallManCount,
 } from '../shared/simulation.js';
 import type { PlayerInput } from '../shared/types.js';
 
@@ -42,7 +47,8 @@ describe('CocoLand Physics & Rules Simulation', () => {
     s.strikeCooldown = 999;
   }
 
-  it('a lake monster bites a player in the water, wounds them and spits them back out', () => {
+  // Classic (anglerfish / serpent) rules only
+  it.skipIf(TALLMEN_RULES)('a lake monster bites a player in the water, wounds them and spits them back out', () => {
     const map = getMapDefinition('emerald_lagoon');
     const sim = createInitialSimulation(
       map,
@@ -65,7 +71,8 @@ describe('CocoLand Physics & Rules Simulation', () => {
     expect(p1.y).toBeGreaterThan(0.5); // back on solid footing
   });
 
-  it('three wounds and the lake monster takes you', () => {
+  // Classic (anglerfish / serpent) rules only
+  it.skipIf(TALLMEN_RULES)('three wounds and the lake monster takes you', () => {
     const map = getMapDefinition('emerald_lagoon');
     const sim = createInitialSimulation(
       map,
@@ -89,7 +96,8 @@ describe('CocoLand Physics & Rules Simulation', () => {
     expect(p1.status).toBe('eliminated');
   });
 
-  it('health regenerates slowly after a while out of danger', () => {
+  // Classic (anglerfish / serpent) rules only
+  it.skipIf(TALLMEN_RULES)('health regenerates slowly after a while out of danger', () => {
     const map = getMapDefinition('emerald_lagoon');
     const sim = createInitialSimulation(map, 'race_survival', [{ id: 'p1', name: 'Alice', color: '#38bdf8', isBot: false }], true);
     parkSerpentFarAway(sim);
@@ -103,7 +111,8 @@ describe('CocoLand Physics & Rules Simulation', () => {
     expect(p1.health).toBeGreaterThan(wounded);
   });
 
-  it('the serpent instantly takes anyone who touches the water near it', () => {
+  // Classic (anglerfish / serpent) rules only
+  it.skipIf(TALLMEN_RULES)('the serpent instantly takes anyone who touches the water near it', () => {
     const map = getMapDefinition('emerald_lagoon');
     const sim = createInitialSimulation(map, 'race_survival', [{ id: 'p1', name: 'Alice', color: '#38bdf8', isBot: false }], true);
     const p1 = sim.players[0];
@@ -119,7 +128,8 @@ describe('CocoLand Physics & Rules Simulation', () => {
     expect(p1.status).toBe('eliminated');
   });
 
-  it('a harpoon stuns a lake monster, but provokes the serpent if it is close', () => {
+  // Classic (anglerfish / serpent) rules only
+  it.skipIf(TALLMEN_RULES)('a harpoon stuns a lake monster, but provokes the serpent if it is close', () => {
     const map = getMapDefinition('emerald_lagoon');
     const sim = createInitialSimulation(
       map,
@@ -159,7 +169,8 @@ describe('CocoLand Physics & Rules Simulation', () => {
     expect(p2.status).toBe('catching');
   });
 
-  it('the serpent surfaces on its own, watches, and sinks back without hurting anyone', () => {
+  // Classic (anglerfish / serpent) rules only
+  it.skipIf(TALLMEN_RULES)('the serpent surfaces on its own, watches, and sinks back without hurting anyone', () => {
     const map = getMapDefinition('emerald_lagoon');
     const sim = createInitialSimulation(map, 'race_survival', [{ id: 'p1', name: 'Alice', color: '#38bdf8', isBot: false }], true);
     const p1 = sim.players[0];
@@ -175,7 +186,8 @@ describe('CocoLand Physics & Rules Simulation', () => {
     expect(p1.status).toBe('alive');
   });
 
-  it('respawns caught players at start or checkpoint in respawn_rush mode', () => {
+  // Classic (anglerfish / serpent) rules only
+  it.skipIf(TALLMEN_RULES)('respawns caught players at start or checkpoint in respawn_rush mode', () => {
     const map = getMapDefinition('emerald_lagoon');
     const sim = createInitialSimulation(
       map,
@@ -342,5 +354,151 @@ describe('Map hazards', () => {
     expect(gustAt(map, GUST_GRACE + 0.1).phase).toBe('warn');
     expect(gustAt(map, GUST_GRACE + g.warning + 0.1).phase).toBe('blow');
     expect(gustAt(map, 40)).toEqual(gustAt(map, 40));
+  });
+});
+
+describe('Tall men', () => {
+  const solo = (mode: 'race_survival' | 'respawn_rush' = 'race_survival') =>
+    createInitialSimulation(getMapDefinition('emerald_lagoon'), mode, [{ id: 'p1', name: 'Alice', color: '#38bdf8', isBot: false }], true);
+
+  /** Open water well away from any slab, near the given tall man. */
+  function openWaterNear(sim: ReturnType<typeof solo>, mx: number, mz: number, dist: number): { x: number; z: number } {
+    for (let a = 0; a < Math.PI * 2; a += 0.2) {
+      const x = mx + Math.cos(a) * dist;
+      const z = mz + Math.sin(a) * dist;
+      const clear = sim.map.slabs.every((d) => Math.abs(x - d.x) > d.width / 2 + 2 || Math.abs(z - d.z) > d.depth / 2 + 2);
+      if (clear && z > 6 && z < sim.map.courseLength - 6) return { x, z };
+    }
+    throw new Error('no open water found');
+  }
+
+  it.runIf(TALLMEN_RULES)('only tall men are in the lake, 3-4 depending on size', () => {
+    const sim = solo();
+    expect(sim.monsters.every((m) => m.kind === 'tallman')).toBe(true);
+    expect(sim.monsters.length).toBe(tallManCount(sim.map));
+    expect(sim.monsters.length).toBeGreaterThanOrEqual(3);
+    expect(sim.monsters.length).toBeLessThanOrEqual(4);
+  });
+
+  it.runIf(TALLMEN_RULES)('falling in the water means swimming, not damage', () => {
+    const sim = solo();
+    for (const m of sim.monsters) m.x = 900; // nobody near
+    const p1 = sim.players[0];
+    p1.grounded = false;
+    p1.standingSlabId = null;
+    p1.x = 0;
+    p1.z = 4.5;
+    p1.y = 0.02;
+    p1.vy = -2;
+    stepSimulation(sim, new Map(), FIXED_DT);
+    expect(p1.status).toBe('alive');
+    expect(p1.swimming).toBe(true);
+    expect(p1.health).toBe(PLAYER_MAX_HEALTH);
+    expect(sim.events.some((e) => e.type === 'swim_start')).toBe(true);
+    // Swims slowly
+    for (let i = 0; i < 60; i++) stepSimulation(sim, new Map([['p1', emptyInput(i + 2, { moveZ: 1 })]]), FIXED_DT);
+    expect(Math.hypot(p1.vx, p1.vz)).toBeLessThanOrEqual(SWIM_SPEED + 0.01);
+    expect(p1.y).toBeLessThan(0);
+  });
+
+  it.runIf(TALLMEN_RULES)('a tall man rushes a swimmer, grabs them and kills them', () => {
+    const sim = solo();
+    const tm = sim.monsters[0];
+    for (const m of sim.monsters.slice(1)) m.x = 900;
+    const spot = openWaterNear(sim, tm.x, tm.z, 30);
+    const p1 = sim.players[0];
+    p1.grounded = false;
+    p1.standingSlabId = null;
+    p1.x = spot.x;
+    p1.z = spot.z;
+    p1.y = 0.02;
+    p1.vy = -2;
+    stepSimulation(sim, new Map(), FIXED_DT);
+    expect(p1.swimming).toBe(true);
+    stepSimulation(sim, new Map(), FIXED_DT);
+    expect(tm.mode).toBe('hunting');
+    let grabbed = false;
+    for (let i = 0; i < 60 * 12 && !grabbed; i++) {
+      stepSimulation(sim, new Map(), FIXED_DT);
+      grabbed = p1.status === 'catching';
+    }
+    expect(grabbed).toBe(true);
+    expect(tm.mode).toBe('grabbing');
+    for (let i = 0; i < Math.ceil((TALLMAN_GRAB_TIME + TALLMAN_HOLD_TIME) * 60) + 5; i++) stepSimulation(sim, new Map(), FIXED_DT);
+    expect(p1.status).toBe('eliminated');
+    // He held them up high before the end
+    expect(p1.y).toBeGreaterThan(5);
+  });
+
+  it.runIf(TALLMEN_RULES)('climbing back onto land makes you safe: the tall man gives up', () => {
+    const sim = solo();
+    const tm = sim.monsters[0];
+    for (const m of sim.monsters.slice(1)) m.x = 900;
+    const spot = openWaterNear(sim, tm.x, tm.z, 30);
+    const p1 = sim.players[0];
+    p1.grounded = false;
+    p1.standingSlabId = null;
+    p1.x = spot.x;
+    p1.z = spot.z;
+    p1.y = 0.02;
+    p1.vy = -2;
+    stepSimulation(sim, new Map(), FIXED_DT);
+    stepSimulation(sim, new Map(), FIXED_DT);
+    expect(tm.mode).toBe('hunting');
+    // Teleport them onto the start shore, as if they'd climbed out
+    p1.swimming = false;
+    p1.grounded = true;
+    p1.standingSlabId = 'start_shore';
+    p1.x = 0;
+    p1.z = 0;
+    p1.y = sim.map.shoreHeight;
+    for (let i = 0; i < 30; i++) stepSimulation(sim, new Map(), FIXED_DT);
+    expect(tm.mode).toBe('staring');
+    expect(p1.status).toBe('alive');
+  });
+
+  it.runIf(TALLMEN_RULES)('a swimmer can kick up out of the water onto a slab', () => {
+    const sim = solo();
+    for (const m of sim.monsters) m.x = 900;
+    const slab = sim.map.slabs.filter((d) => (d.type === 'solid' || d.type === 'checkpoint') && !d.moveAxis && d.style !== 'vent').sort((a, b) => b.width * b.depth - a.width * a.depth)[0];
+    const p1 = sim.players[0];
+    p1.grounded = false;
+    p1.standingSlabId = null;
+    p1.swimming = true;
+    p1.x = slab.x;
+    p1.z = slab.z - slab.depth / 2 - 0.7;
+    p1.y = -0.95;
+    let landed = false;
+    for (let i = 0; i < 90 && !landed; i++) {
+      stepSimulation(sim, new Map([['p1', emptyInput(i + 1, { moveZ: 1, jump: i < 3 })]]), FIXED_DT);
+      landed = p1.grounded && p1.standingSlabId === slab.id;
+    }
+    expect(landed).toBe(true);
+    expect(p1.swimming).toBe(false);
+  });
+
+  it.runIf(TALLMEN_RULES)('bots that fall in swim back out', () => {
+    const sim = createInitialSimulation(
+      getMapDefinition('emerald_lagoon'),
+      'respawn_rush',
+      [{ id: 'bot-1', name: 'B', color: '#10b981', isBot: true, botDifficulty: 'hard' }],
+      true
+    );
+    for (const m of sim.monsters) m.x = 900;
+    const bot = sim.players[0];
+    const slab = sim.map.slabs.filter((d) => (d.type === 'solid' || d.type === 'checkpoint') && !d.moveAxis && d.style !== 'vent').sort((a, b) => b.width * b.depth - a.width * a.depth)[0];
+    bot.grounded = false;
+    bot.standingSlabId = null;
+    bot.swimming = true;
+    bot.x = slab.x + slab.width / 2 + 2.5;
+    bot.z = slab.z;
+    bot.y = -0.95;
+    const ai = new BotController();
+    let out = false;
+    for (let i = 0; i < 60 * 6 && !out; i++) {
+      stepSimulation(sim, new Map([['bot-1', ai.computeInput(sim, bot, FIXED_DT)]]), FIXED_DT);
+      out = bot.grounded && !bot.swimming;
+    }
+    expect(out).toBe(true);
   });
 });

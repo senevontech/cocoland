@@ -22,6 +22,7 @@ import type {
 import type { CameraViewMode } from '../engine/CameraController';
 import { isTouchDevice } from '../game/TouchControls';
 import { SoundEngine } from '../audio/SoundEngine';
+import type { HudLuma, HudZone } from '../engine/HudContrast';
 
 /** Online play needs the WebSocket server; static builds hide it unless VITE_ENABLE_ONLINE=true. */
 const ONLINE_ENABLED = import.meta.env.DEV || import.meta.env.VITE_ENABLE_ONLINE === 'true';
@@ -90,6 +91,7 @@ export interface UIHandlers {
 
 export class UIManager {
   private screen: 'menu' | 'lobby' | 'hud' | 'results' = 'menu';
+  private animatedScreen: string | null = null;
   private playerName = 'Explorer';
   private playerColor = AVATAR_COLORS[0];
   private selectedMode: GameMode = 'race_survival';
@@ -139,6 +141,8 @@ export class UIManager {
     harpoonMeter?: HTMLElement;
   } = {};
   private lastHealth = 100;
+  /** Zones currently showing dark text over a bright scene */
+  private readonly lightZones = new Set<HudZone>();
 
   /** Phones / short landscape screens get a compact one-screen menu */
   private compact = false;
@@ -149,6 +153,7 @@ export class UIManager {
     private readonly handlers: UIHandlers
   ) {
     this.compact = this.isCompact();
+    document.documentElement.classList.toggle('gfx-high', this.highQuality);
     this.renderMenu();
     // UI feedback: confirm chime on match-starting buttons, soft click on everything else
     this.root.addEventListener('click', (e) => {
@@ -175,6 +180,19 @@ export class UIManager {
     return this.screen;
   }
 
+  /** Menus, lobby and results are opaque and fill the viewport, so nothing behind them needs drawing. */
+  public get coversViewport(): boolean {
+    return this.screen !== 'hud';
+  }
+
+  /** 'enter' the first time a screen renders, so re-renders on every click don't replay the animation. */
+  private enterClass(): string {
+    const key = this.screen + (this.compact ? '-c' : '');
+    if (this.animatedScreen === key) return '';
+    this.animatedScreen = key;
+    return 'enter';
+  }
+
   public setError(message: string): void {
     this.errorMessage = message;
     if (this.screen === 'menu') this.renderMenu();
@@ -186,6 +204,30 @@ export class UIManager {
     if (this.hudEls.camLabel) {
       this.hudEls.camLabel.textContent = mode === 'first' ? '1st' : '3rd';
     }
+  }
+
+  /**
+   * Flip each HUD zone between light text (dark scene) and dark text (bright scene).
+   * The gap between the two thresholds stops a zone flickering on mid-grey backgrounds.
+   */
+  public setHudContrast(luma: HudLuma): void {
+    const html = document.documentElement;
+    for (const zone of Object.keys(luma) as HudZone[]) {
+      const v = luma[zone];
+      const isLight = this.lightZones.has(zone);
+      if (!isLight && v > 0.6) {
+        this.lightZones.add(zone);
+        html.classList.add(`hl-${zone}`);
+      } else if (isLight && v < 0.47) {
+        this.lightZones.delete(zone);
+        html.classList.remove(`hl-${zone}`);
+      }
+    }
+  }
+
+  private clearHudContrast(): void {
+    for (const zone of this.lightZones) document.documentElement.classList.remove(`hl-${zone}`);
+    this.lightZones.clear();
   }
 
   public showBanner(text: string, tone: 'info' | 'danger' | 'success' = 'info', durationMs = 1800): void {
@@ -204,7 +246,9 @@ export class UIManager {
 
   public showHud(): void {
     this.screen = 'hud';
+    this.animatedScreen = 'hud';
     this.errorMessage = '';
+    this.clearHudContrast();
     this.renderHudSkeleton();
   }
 
@@ -237,7 +281,7 @@ export class UIManager {
 
     this.root.innerHTML = `
       <div class="screen interactive">
-        <div class="sheet sheet-narrow">
+        <div class="sheet sheet-narrow ${this.enterClass()}">
           <header class="sheet-head result-head ${tone}">
             <div>
               <div class="eyebrow">${coopSuccess !== null ? 'Co-op result' : 'Final standings'}</div>
@@ -316,41 +360,59 @@ export class UIManager {
     };
 
     this.root.innerHTML = `
-      <div class="screen interactive">
-        <div class="sheet">
-          <header class="sheet-head">
-            <div>
+      <div class="screen menu-screen interactive">
+        <div class="sheet menu-sheet ${this.enterClass()}">
+          <aside class="menu-hero">
+            <div class="hero-top">
               <div class="eyebrow">3D Multiplayer · Lake Crossing</div>
-              <h1 class="wordmark">CocoLand <em>/ Crossing</em></h1>
-              <p class="sub">Leap slab to slab. Touch the water and the lake monsters come for you.</p>
+              <div class="head-actions">
+                <button id="btn-quality" class="toggle ${this.highQuality ? 'on' : ''}"><i class="dot"></i>GFX ${this.highQuality ? 'High' : 'Lite'}</button>
+                <button id="btn-mute" class="toggle ${this.muted ? '' : 'on'}"><i class="dot"></i>Audio ${this.muted ? 'Off' : 'On'}</button>
+              </div>
             </div>
-            <div class="head-actions">
-              <button id="btn-quality" class="toggle ${this.highQuality ? 'on' : ''}"><i class="dot"></i>GFX ${this.highQuality ? 'High' : 'Lite'}</button>
-              <button id="btn-mute" class="toggle ${this.muted ? '' : 'on'}"><i class="dot"></i>Audio ${this.muted ? 'Off' : 'On'}</button>
-            </div>
-          </header>
 
-          <div class="sheet-body">
-            <section class="section">
-              <div class="section-label"><b>00</b>Explorer</div>
-              <div class="inline-fields">
-                <div>
-                  <label class="field-label" for="inp-name">Name</label>
-                  <input id="inp-name" type="text" maxlength="16" value="${this.esc(this.playerName)}" />
-                </div>
-                <div>
-                  <span class="field-label">Color</span>
-                  <div class="swatch-row">
-                    ${AVATAR_COLORS.map(
-                      (c) => `<button class="swatch ${c === this.playerColor ? 'active' : ''}" data-color="${c}" style="background:${c}" aria-label="Color ${c}"></button>`
-                    ).join('')}
-                  </div>
+            <h1 class="hero-mark">
+              <span class="hero-line"><img class="hero-logo" src="/logo.png" alt="" />Coco</span>
+              <span class="hero-line">Land</span>
+              <em>/ Crossing</em>
+            </h1>
+            <p class="hero-sub">Leap slab to slab. Touch the water and the lake monsters come for you.</p>
+
+            <div class="hero-explorer">
+              <label class="msec-label" for="inp-name"><b>00</b>Explorer</label>
+              <div class="explorer-row">
+                <input id="inp-name" type="text" maxlength="16" value="${this.esc(this.playerName)}" />
+                <div class="swatch-row">
+                  ${AVATAR_COLORS.map(
+                    (c) => `<button class="swatch ${c === this.playerColor ? 'active' : ''}" data-color="${c}" style="background:${c}" aria-label="Color ${c}"></button>`
+                  ).join('')}
                 </div>
               </div>
-            </section>
+            </div>
 
-            <section class="section">
-              <div class="section-label"><b>01</b>Mode</div>
+            <div class="hero-cta">
+              <button id="btn-play-offline" class="btn btn-primary btn-xl">Start match <span class="arrow">→</span></button>
+              ${
+                ONLINE_ENABLED
+                  ? `
+              <div class="divider-label">Online · up to 8</div>
+              <div class="online-row">
+                <button id="btn-quick-play" class="btn btn-amber">Quick play</button>
+                <button id="btn-create-private" class="btn">Private room</button>
+                <div class="join-group">
+                  <input id="inp-join-code" type="text" maxlength="6" placeholder="CODE" value="${this.esc(this.joinCodeInput)}" />
+                  <button id="btn-join-room" class="btn">Join</button>
+                </div>
+              </div>`
+                  : ''
+              }
+              ${this.errorMessage ? `<div class="error-toast">${this.esc(this.errorMessage)}</div>` : ''}
+            </div>
+          </aside>
+
+          <main class="menu-config">
+            <section class="msec msec-mode">
+              <h2 class="msec-label"><b>01</b>Mode</h2>
               <div class="tile-grid">
                 ${MODE_INFO.map(
                   (m) => `
@@ -362,8 +424,8 @@ export class UIManager {
               </div>
             </section>
 
-            <section class="section">
-              <div class="section-label"><b>02</b>Course</div>
+            <section class="msec msec-course">
+              <h2 class="msec-label"><b>02</b>Course</h2>
               <div class="tile-grid cols-4">
                 ${MAP_SUMMARIES.map(
                   (m) => `
@@ -375,8 +437,8 @@ export class UIManager {
               </div>
             </section>
 
-            <section class="section">
-              <div class="section-label"><b>03</b>Opponents</div>
+            <section class="msec msec-opp">
+              <h2 class="msec-label"><b>03</b>Opponents</h2>
               <div class="opponents">
                 <div>
                   <span class="field-label">AI Bots</span>
@@ -399,26 +461,7 @@ export class UIManager {
                 </div>
               </div>
             </section>
-          </div>
-
-          <footer class="sheet-foot">
-            <button id="btn-play-offline" class="btn btn-primary btn-lg btn-block">Start match <span class="arrow">→</span></button>
-            ${
-              ONLINE_ENABLED
-                ? `
-            <div class="divider-label">Online · up to 8</div>
-            <div class="online-row">
-              <button id="btn-quick-play" class="btn btn-amber">Quick play</button>
-              <button id="btn-create-private" class="btn">Private room</button>
-              <div class="join-group">
-                <input id="inp-join-code" type="text" maxlength="6" placeholder="CODE" value="${this.esc(this.joinCodeInput)}" />
-                <button id="btn-join-room" class="btn">Join</button>
-              </div>
-            </div>`
-                : ''
-            }
-            ${this.errorMessage ? `<div class="error-toast">${this.esc(this.errorMessage)}</div>` : ''}
-          </footer>
+          </main>
         </div>
       </div>
     `;
@@ -446,9 +489,9 @@ export class UIManager {
     const online = ONLINE_ENABLED && this.compactOnline;
     this.root.innerHTML = `
       <div class="screen compact-screen interactive">
-        <div class="csheet">
+        <div class="csheet ${this.enterClass()}">
           <header class="chead">
-            <h1 class="cmark">CocoLand <em>/ Crossing</em></h1>
+            <h1 class="cmark"><img class="logo-mark" src="/logo.png" alt="" />CocoLand <em>/ Crossing</em></h1>
             <div class="head-actions">
               <button id="btn-quality" class="toggle ${this.highQuality ? 'on' : ''}"><i class="dot"></i>GFX</button>
               <button id="btn-mute" class="toggle ${this.muted ? '' : 'on'}"><i class="dot"></i>SND</button>
@@ -556,6 +599,7 @@ export class UIManager {
 
     this.root.querySelector('#btn-quality')?.addEventListener('click', () => {
       this.highQuality = this.handlers.onToggleQuality();
+      document.documentElement.classList.toggle('gfx-high', this.highQuality);
       this.renderMenu();
     });
 
@@ -607,7 +651,7 @@ export class UIManager {
 
     this.root.innerHTML = `
       <div class="screen interactive">
-        <div class="sheet sheet-narrow">
+        <div class="sheet sheet-narrow ${this.enterClass()}">
           <header class="sheet-head">
             <div>
               <div class="eyebrow">${this.lobby.isPublic ? 'Public room' : 'Private room'} · ${this.lobby.players.length}/8</div>
@@ -722,10 +766,13 @@ export class UIManager {
       <div class="danger-vignette" id="hud-danger"></div>
       <div class="hud-layer ${this.touchMode ? 'touch-hud' : ''}">
         <div class="hud-top">
-          <div class="hud-left">
-            <div class="hud-panel hud-mode">
-              <span class="k" id="hud-mode-k">Mode</span>
-              <span class="v" id="hud-mode">Loading…</span>
+          <div class="hud-left" data-hz="tl">
+            <div class="hud-id">
+              <img class="hud-logo" src="/logo.png" alt="CocoLand" />
+              <div class="hud-panel hud-mode">
+                <span class="k" id="hud-mode-k">Mode</span>
+                <span class="v" id="hud-mode">Loading…</span>
+              </div>
             </div>
             <div class="hud-panel hud-health" id="hud-health">
               <div class="row"><span>Health</span><b id="hud-health-v">100</b></div>
@@ -733,7 +780,7 @@ export class UIManager {
               <div class="deep-one" id="hud-deep-one"></div>
             </div>
           </div>
-          <div class="hud-panel hud-clock">
+          <div class="hud-panel hud-clock" data-hz="tc">
             <div class="hud-clock-row">
               <span>Start</span>
               <span class="hud-time" id="hud-timer">0:00</span>
@@ -741,13 +788,13 @@ export class UIManager {
             </div>
             <div class="progress-track" id="hud-progress"><div class="progress-fill" id="hud-progress-fill"></div></div>
           </div>
-          <div class="hud-right interactive">
+          <div class="hud-right interactive" data-hz="tr">
             <div class="hud-panel hud-stat" id="hud-alive"></div>
             <button id="hud-exit" class="icon-btn danger" aria-label="Exit match">${ICON_CLOSE}</button>
           </div>
         </div>
 
-        <div class="hud-center">
+        <div class="hud-center" data-hz="c">
           <div id="hud-banner-area"></div>
           <div class="danger-text" id="hud-danger-text"></div>
           ${this.touchMode ? '' : `<button id="hud-lock" class="lock-prompt">${ICON_MOUSE}Click to lock mouse &amp; play</button>`}
@@ -758,7 +805,7 @@ export class UIManager {
           ${
             this.touchMode
               ? '<span></span>'
-              : `<div class="hud-panel keys">
+              : `<div class="hud-panel keys" data-hz="bl">
             <div class="keys-row">
               <span><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> Move</span>
               <span><kbd>Space</kbd> Jump</span>
@@ -778,7 +825,7 @@ export class UIManager {
           ${
             this.touchMode
               ? ''
-              : `<div class="hud-actions interactive">
+              : `<div class="hud-actions interactive" data-hz="br">
             <div class="hud-panel shove-meter">
               <div class="row"><span>Shove</span><b id="hud-shove">Ready</b></div>
               <div class="meter" id="hud-shove-meter"><div></div></div>

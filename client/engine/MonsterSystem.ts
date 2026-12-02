@@ -4,6 +4,7 @@ import type { MonsterState } from '@shared/types';
 import { clone as cloneSkinned } from 'three/examples/jsm/utils/SkeletonUtils.js';
 import { TextureFactory } from './TextureFactory';
 import { MonsterAssets, type MonsterTemplate } from './MonsterAssets';
+import { TallManRenderer } from './TallManRenderer';
 import { SerpentRenderer } from './SerpentRenderer';
 
 interface MonsterRig {
@@ -280,10 +281,12 @@ export class MonsterSystem {
   private readonly unsubscribe: () => void;
 
   private serpent: SerpentRenderer | null = null;
+  private readonly tallMen = new Map<string, TallManRenderer>();
 
   constructor(initialMonsters: MonsterState[]) {
     for (const m of initialMonsters) {
       if (m.kind === 'serpent') this.ensureSerpent();
+      else if (m.kind === 'tallman') this.ensureTallMan(m.id);
       else this.addRig(m);
     }
     // Swap procedural stand-ins for the real model as soon as it has loaded
@@ -309,6 +312,21 @@ export class MonsterSystem {
       this.root.add(this.serpent.root);
     }
     return this.serpent;
+  }
+
+  /** The renderer for a tall man, if one exists. */
+  public getTallMan(id: string): TallManRenderer | undefined {
+    return this.tallMen.get(id);
+  }
+
+  private ensureTallMan(id: string): TallManRenderer {
+    let t = this.tallMen.get(id);
+    if (!t) {
+      t = new TallManRenderer();
+      this.tallMen.set(id, t);
+      this.root.add(t.root);
+    }
+    return t;
   }
 
   private addRig(m: MonsterState): MonsterRig {
@@ -465,6 +483,10 @@ export class MonsterSystem {
         this.ensureSerpent().sync(m, dt, camera);
         continue;
       }
+      if (m.kind === 'tallman') {
+        this.ensureTallMan(m.id).sync(m, dt, camera);
+        continue;
+      }
       const rig = this.rigs.get(m.id) ?? this.addRig(m);
 
       const visible = !camera || (m.x - camera.x) ** 2 + (m.z - camera.z) ** 2 < MONSTER_DRAW_RANGE * MONSTER_DRAW_RANGE;
@@ -539,6 +561,8 @@ export class MonsterSystem {
     this.unsubscribe();
     for (const id of [...this.rigs.keys()]) this.removeRig(id);
     this.serpent?.dispose();
+    for (const t of this.tallMen.values()) t.dispose();
+    this.tallMen.clear();
     this.serpent = null;
     this.kit.dispose();
   }

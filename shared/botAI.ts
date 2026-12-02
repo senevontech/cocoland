@@ -61,6 +61,9 @@ export class BotController {
       };
     }
 
+    // In the water: swim hard for the nearest footing and kick up onto it
+    if (bot.swimming) return this.swimToSafety(state, bot, mem);
+
     // Choose target point (either Finish Shore or best next safe slab)
     // Mid-air: commit to the slab chosen at takeoff instead of retargeting further ahead
     const target =
@@ -220,6 +223,50 @@ export class BotController {
       jump: shouldJump,
       sprint,
       shove,
+    };
+  }
+
+  /** Nearest climbable edge (slab or shore), preferring footing that is further along the course. */
+  private swimToSafety(state: SimulationState, bot: PlayerState, mem: BotMemory): PlayerInput {
+    let bestX = bot.x;
+    let bestZ = bot.z + 1;
+    let bestScore = Infinity;
+    let bestEdge = Infinity;
+    const consider = (cx: number, cz: number, hw: number, hd: number) => {
+      // Closest point on the footprint, pulled slightly inside so we land on it
+      const px = Math.max(cx - hw + 0.5, Math.min(cx + hw - 0.5, bot.x));
+      const pz = Math.max(cz - hd + 0.5, Math.min(cz + hd - 0.5, bot.z));
+      const ex = Math.max(0, Math.abs(bot.x - cx) - hw);
+      const ez = Math.max(0, Math.abs(bot.z - cz) - hd);
+      const edge = Math.hypot(ex, ez);
+      const score = edge - (cz > bot.z ? 0.6 : 0);
+      if (score < bestScore) {
+        bestScore = score;
+        bestEdge = edge;
+        bestX = px;
+        bestZ = pz;
+      }
+    };
+    for (let i = 0; i < state.slabs.length; i++) {
+      const rt = state.slabs[i];
+      const def = state.map.slabs[i];
+      if (rt.sinkPhase !== 'idle' || rt.permanentlySunk || rt.y <= 0.08) continue;
+      consider(rt.x, rt.z, def.width * 0.5, def.depth * 0.5);
+    }
+    const halfLake = state.map.lakeWidth * 0.5;
+    if (!state.startShoreSubmerged) consider(0, -state.map.startShoreDepth * 0.5 + 1.1, halfLake, state.map.startShoreDepth * 0.5 + 1.1);
+    if (state.mode !== 'last_survivor') {
+      consider(0, state.map.courseLength + state.map.finishShoreDepth * 0.5 - 1.1, halfLake, state.map.finishShoreDepth * 0.5 + 1.1);
+    }
+    mem.targetSlabId = null;
+    return {
+      seq: mem.seq,
+      moveX: 0,
+      moveZ: 1,
+      yaw: Math.atan2(bestX - bot.x, bestZ - bot.z),
+      jump: bestEdge < 0.95,
+      sprint: true,
+      shove: false,
     };
   }
 

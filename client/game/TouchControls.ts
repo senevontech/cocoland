@@ -71,14 +71,14 @@ export class TouchControls {
     this.root.innerHTML = `
       <div class="touch-zone touch-zone-left" data-zone="stick"></div>
       <div class="touch-zone touch-zone-right" data-zone="look"></div>
-      <div class="stick-base"><div class="stick-knob"></div></div>
-      <div class="touch-buttons">
+      <div class="stick-base" data-hz="bl"><div class="stick-knob"></div></div>
+      <div class="touch-buttons" data-hz="br">
         <button class="tbtn tbtn-shove tbtn-harpoon" data-btn="harpoon">${ICON('<path d="M4 20L18 6M13 5h6v6M9 15l-3-1M9 15l1 3"/>')}<span>HARPOON</span></button>
         <button class="tbtn tbtn-shove" data-btn="shove">${ICON('<path d="M4 12h12M12 6l6 6-6 6"/>')}<span>SHOVE</span></button>
         <button class="tbtn tbtn-sprint" data-btn="sprint">${ICON('<path d="M6 6l6 6-6 6M13 6l6 6-6 6"/>')}<span>RUN</span></button>
         <button class="tbtn tbtn-jump" data-btn="jump">${ICON('<path d="M5 15l7-7 7 7"/>')}<span>JUMP</span></button>
       </div>
-      <div class="touch-top">
+      <div class="touch-top" data-hz="tr">
         <button class="tbtn-sm" data-btn="cam">CAM</button>
         <button class="tbtn-sm" data-btn="scores">SCORES</button>
         <button class="tbtn-sm tbtn-spectate" data-btn="spectate">NEXT ▶</button>

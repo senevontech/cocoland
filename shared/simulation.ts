@@ -82,6 +82,37 @@ export const SERPENT_WATER_RANGE_UP = 30;
 export const SERPENT_PROVOKE_RANGE = 26;
 export const SERPENT_PROVOKE_RANGE_UP = 45;
 
+// The Tall Men: wading giants. Fall in the water and they come for you; only land is safe.
+/** true = tall men only (no anglerfish / serpent) and players swim instead of being bitten */
+export const TALLMEN_RULES = true;
+export const TALLMAN_HEIGHT = 14;
+/** Share of his height under the water (0.27 = knee deep, 0.45 = waist deep) */
+export const TALLMAN_SUBMERGE = 0.45;
+export const TALLMAN_WALK_SPEED = 3.6;
+/** Full-tilt run at a swimmer (giant strides: ~4x a swimming player, ~2x a sprinting one) */
+export const TALLMAN_RUSH_SPEED = 45;
+/** Within this distance he lunges, faster still */
+export const TALLMAN_LUNGE_RANGE = 14;
+export const TALLMAN_LUNGE_SPEED = 40;
+export const TALLMAN_ACCEL = 10;
+export const TALLMAN_TURN_WANDER = 0.7;
+export const TALLMAN_TURN_HUNT = 6;
+/** How far away a tall man notices a swimmer (covers the whole lake) */
+export const TALLMAN_SENSE_RANGE = 300;
+/** While wandering they shadow the players: wander spots are this far (min..max) from someone */
+export const TALLMAN_STALK_DIST: [number, number] = [12, 28];
+/** A swimmer this close (horizontally) gets snatched */
+export const TALLMAN_REACH = 4.2;
+export const TALLMAN_GRAB_TIME = 0.7;
+/** Lift to the mouth, rear back, bite, chew (the client times the bite at 68% of this) */
+export const TALLMAN_HOLD_TIME = 2.6;
+export const TALLMAN_STARE_TIME = 3;
+/** Swimming: feet this far under the surface, slow strokes, and a kick to climb out */
+export const SWIM_Y = -0.95;
+export const SWIM_SPEED = 2.6;
+export const SWIM_SPRINT_SPEED = 3.4;
+export const SWIM_JUMP_SPEED = 9.4;
+
 /** Grace period before the first storm gust */
 export const GUST_GRACE = 6;
 
@@ -205,6 +236,7 @@ export function createInitialSimulation(
       sinceHurt: 99,
       hurtGrace: 0,
       harpoonCooldown: 0,
+      swimming: false,
       lastProcessedInputSeq: 0,
     };
   });
@@ -235,7 +267,47 @@ export function createInitialSimulation(
   };
 }
 
+/** 3 tall men on small lakes, 4 on big ones. */
+export function tallManCount(map: MapDefinition): number {
+  return clamp(Math.round((map.lakeWidth * map.courseLength) / 10000), 3, 4);
+}
+
+function createTallMen(map: MapDefinition): MonsterState[] {
+  const rng = new SeededRng(map.seed + 313);
+  const n = tallManCount(map);
+  const out: MonsterState[] = [];
+  for (let i = 0; i < n; i++) {
+    const x = (i % 2 === 0 ? -1 : 1) * map.lakeWidth * rng.range(0.12, 0.32);
+    const z = map.courseLength * (0.22 + (0.62 * (i + 0.5)) / n);
+    out.push({
+      id: `tallman-${i}`,
+      kind: 'tallman',
+      homeX: x,
+      homeZ: z,
+      x,
+      y: 0,
+      z,
+      yaw: rng.range(0, Math.PI * 2),
+      patrolRadiusX: 0,
+      patrolRadiusZ: 0,
+      patrolSpeed: 0,
+      patrolPhase: rng.range(0, 100),
+      mode: 'patrol',
+      targetPlayerId: null,
+      actionTimer: rng.range(0, 3),
+      jawOpen: 0,
+      strikeX: x,
+      strikeY: 0,
+      strikeZ: z,
+      strikeWindup: 0,
+      strikeCooldown: 0,
+    });
+  }
+  return out;
+}
+
 function createMonstersForMap(map: MapDefinition): MonsterState[] {
+  if (TALLMEN_RULES) return createTallMen(map);
   const rng = new SeededRng(map.seed + 99);
   const monsters: MonsterState[] = [];
   const count = map.monsterCount;
@@ -605,7 +677,13 @@ function updateAlivePlayer(
   const worldDirX = normZ * sinY - normX * cosY;
   const worldDirZ = normZ * cosY + normX * sinY;
 
-  const targetSpeed = input?.sprint ? SPRINT_SPEED : WALK_SPEED;
+  const targetSpeed = player.swimming
+    ? input?.sprint
+      ? SWIM_SPRINT_SPEED
+      : SWIM_SPEED
+    : input?.sprint
+      ? SPRINT_SPEED
+      : WALK_SPEED;
   const desiredVx = worldDirX * targetSpeed;
   const desiredVz = worldDirZ * targetSpeed;
 
@@ -615,7 +693,7 @@ function updateAlivePlayer(
     if (surface === 'ice') grip = ICE_GRIP;
     else if (surface === 'tile' || surface === 'float') grip = TILE_GRIP;
   }
-  const accel = player.stunTimer > 0 ? 3.5 : player.grounded ? grip : 7.5;
+  const accel = player.stunTimer > 0 ? 3.5 : player.swimming ? 5 : player.grounded ? grip : 7.5;
   const blend = Math.min(1, accel * dt);
   player.vx += (desiredVx - player.vx) * blend;
   player.vz += (desiredVz - player.vz) * blend;
@@ -626,8 +704,18 @@ function updateAlivePlayer(
     if (gust.phase === 'blow') player.vx += gust.dir * state.map.gust.strength * dt;
   }
 
+  // Swimming: a strong kick up out of the water is the only way back onto a slab
+  if (player.swimming && player.jumpBufferTimer > 0 && player.stunTimer <= 0) {
+    player.swimming = false;
+    player.y = WATER_Y;
+    player.vy = SWIM_JUMP_SPEED;
+    player.jumpBufferTimer = 0;
+    player.coyoteTimer = 0;
+    state.events.push({ type: 'jump', playerId: player.id, x: player.x, y: player.y, z: player.z });
+  }
+
   // Jump execution (coyote + buffer)
-  if (player.jumpBufferTimer > 0 && player.coyoteTimer > 0 && player.stunTimer <= 0) {
+  if (!player.swimming && player.jumpBufferTimer > 0 && player.coyoteTimer > 0 && player.stunTimer <= 0) {
     player.vy = JUMP_SPEED;
     player.grounded = false;
     player.standingSlabId = null;
@@ -642,8 +730,10 @@ function updateAlivePlayer(
     });
   }
 
-  // Gravity & vertical integration
-  if (!player.grounded) {
+  // Gravity & vertical integration (swimmers just bob at swimming depth)
+  if (player.swimming) {
+    player.vy = (SWIM_Y - player.y) * 4;
+  } else if (!player.grounded) {
     player.vy -= GRAVITY * dt;
   }
 
@@ -671,8 +761,21 @@ function updateAlivePlayer(
     player.vz = Math.min(0, player.vz);
   }
 
+  // Swimmers can't swim in under the shores
+  if (player.swimming) {
+    if (!state.startShoreSubmerged && player.z < 2.2 + PLAYER_RADIUS) {
+      player.z = 2.2 + PLAYER_RADIUS;
+      player.vz = Math.max(0, player.vz);
+    }
+    const finishEdge = state.map.courseLength - 2.2 - PLAYER_RADIUS;
+    if (state.mode !== 'last_survivor' && player.z > finishEdge) {
+      player.z = finishEdge;
+      player.vz = Math.min(0, player.vz);
+    }
+  }
+
   // Resolve walkable surface landing / standing
-  const support = findSupportingSurface(state, player, prevY, slabDefMap);
+  const support = player.swimming ? null : findSupportingSurface(state, player, prevY, slabDefMap);
   if (support) {
     const wasGrounded = player.grounded;
     player.y = support.topY;
@@ -779,9 +882,20 @@ function updateAlivePlayer(
   player.maxProgressZ = Math.max(player.maxProgressZ, clamp(player.z, 0, state.map.courseLength));
 
   // Touching the water: the Deep One takes you if it is near, otherwise a lake monster bites
-  if (player.status === 'alive' && !player.grounded && player.y <= WATER_CATCH_Y) {
-    handleWaterContact(state, player);
+  if (player.status === 'alive' && !player.grounded && !player.swimming && player.y <= WATER_CATCH_Y) {
+    if (TALLMEN_RULES) startSwimming(state, player);
+    else handleWaterContact(state, player);
   }
+}
+
+/** Into the water: no damage, but every tall man in range is coming. */
+function startSwimming(state: SimulationState, player: PlayerState): void {
+  player.swimming = true;
+  player.vy = 0;
+  player.vx *= 0.35;
+  player.vz *= 0.35;
+  player.coyoteTimer = 0;
+  state.events.push({ type: 'swim_start', playerId: player.id, x: player.x, y: 0, z: player.z });
 }
 
 interface SurfaceHit {
@@ -1110,6 +1224,7 @@ function respawnPlayer(state: SimulationState, player: PlayerState): void {
   player.grounded = true;
   player.standingSlabId = player.checkpointIndex > 0 ? null : 'start_shore';
   player.status = 'alive';
+  player.swimming = false;
   player.stunTimer = 0;
   player.catchTimer = 0;
   player.respawnTimer = 0;
@@ -1223,6 +1338,7 @@ function processHarpoons(state: SimulationState, inputsByPlayerId: Map<string, P
     let bestScore = Infinity;
     for (const m of state.monsters) {
       if (m.kind === 'serpent' || m.mode === 'stunned') continue;
+      if (m.kind === 'tallman' && (m.mode === 'grabbing' || m.mode === 'devouring')) continue;
       const dx = m.x - thrower.x;
       const dz = m.z - thrower.z;
       const d = Math.hypot(dx, dz);
@@ -1251,7 +1367,7 @@ function processHarpoons(state: SimulationState, inputsByPlayerId: Map<string, P
       y: thrower.y + 1.35,
       z: thrower.z + fwdZ * 0.4,
       tx: target ? target.x : thrower.x + fwdX * HARPOON_RANGE,
-      ty: target ? Math.max(-0.2, target.y + 0.2) : 0,
+      ty: target ? (target.kind === 'tallman' ? TALLMAN_HEIGHT * 0.45 : Math.max(-0.2, target.y + 0.2)) : 0,
       tz: target ? target.z : thrower.z + fwdZ * HARPOON_RANGE,
     });
 
@@ -1348,6 +1464,10 @@ function updateMonsters(state: SimulationState, dt: number): void {
     const m = state.monsters[mi];
     if (m.kind === 'serpent') {
       updateSerpent(state, m, dt, canStrike);
+      continue;
+    }
+    if (m.kind === 'tallman') {
+      updateTallMan(state, m, dt, canStrike);
       continue;
     }
     if (m.mode === 'stunned') {
@@ -1780,6 +1900,209 @@ function updateSerpent(state: SimulationState, m: MonsterState, dt: number, canA
       m.strikeCooldown = serpentGap(state, 8.3);
     }
   }
+}
+
+// --- Tall men ------------------------------------------------------------------
+
+function nearestSwimmer(state: SimulationState, m: MonsterState): PlayerState | null {
+  let best: PlayerState | null = null;
+  let bestD = TALLMAN_SENSE_RANGE;
+  for (const p of state.players) {
+    if (p.status !== 'alive' || !p.swimming) continue;
+    const d = Math.hypot(p.x - m.x, p.z - m.z);
+    if (d < bestD) {
+      bestD = d;
+      best = p;
+    }
+  }
+  return best;
+}
+
+function pickTallManWander(state: SimulationState, m: MonsterState): void {
+  const halfW = state.map.lakeWidth * 0.5 - 8;
+  const z0 = Math.max(10, state.map.courseLength * 0.08);
+  const z1 = state.map.courseLength * 0.92;
+  // Shadow a living player (each tall man favours a different one), so help is never far away
+  const alive = state.players.filter((p) => p.status === 'alive');
+  for (let i = 0; i < 6; i++) {
+    const salt = state.tick * 0.0137 + m.patrolPhase * 7.31 + i * 3.17;
+    if (alive.length > 0) {
+      const p = alive[Math.floor(hash01(salt + 5.3) * alive.length)];
+      const a = hash01(salt) * Math.PI * 2;
+      const r = TALLMAN_STALK_DIST[0] + hash01(salt + 11.7) * (TALLMAN_STALK_DIST[1] - TALLMAN_STALK_DIST[0]);
+      // Lean the circle ahead of them, into the lake they still have to cross
+      m.homeX = clamp(p.x + Math.cos(a) * r, -halfW, halfW);
+      m.homeZ = clamp(p.z + Math.abs(Math.sin(a)) * r * 0.9 + 6, z0, z1);
+    } else {
+      m.homeX = (hash01(salt) * 2 - 1) * halfW;
+      m.homeZ = z0 + hash01(salt + 11.7) * (z1 - z0);
+    }
+    if (Math.hypot(m.homeX - m.x, m.homeZ - m.z) > 12) break;
+  }
+}
+
+/** Walks (or rushes) toward a point; m.patrolSpeed holds the current speed. Returns the remaining distance. */
+function stepTallMan(m: MonsterState, tx: number, tz: number, maxSpeed: number, turnRate: number, dt: number): number {
+  const dx = tx - m.x;
+  const dz = tz - m.z;
+  const d = Math.hypot(dx, dz);
+  const want = Math.atan2(dx, dz);
+  let off = want - m.yaw;
+  while (off > Math.PI) off -= Math.PI * 2;
+  while (off < -Math.PI) off += Math.PI * 2;
+  const step = turnRate * dt;
+  m.yaw += Math.max(-step, Math.min(step, off));
+  // Slow right down while turning hard; giants don't sidestep
+  const facing = Math.max(0.12, Math.cos(Math.min(Math.abs(off), Math.PI / 2)));
+  const target = d > 0.5 ? maxSpeed * facing : 0;
+  m.patrolSpeed += (target - m.patrolSpeed) * Math.min(1, TALLMAN_ACCEL * dt);
+  if (d > 0.01) {
+    const mv = Math.min(d, m.patrolSpeed * dt);
+    m.x += (dx / d) * mv;
+    m.z += (dz / d) * mv;
+  }
+  return d;
+}
+
+function tallManGrab(state: SimulationState, m: MonsterState, prey: PlayerState): void {
+  m.mode = 'grabbing';
+  m.actionTimer = TALLMAN_GRAB_TIME;
+  m.targetPlayerId = prey.id;
+  m.strikeX = prey.x;
+  m.strikeY = prey.y;
+  m.strikeZ = prey.z;
+  m.yaw = Math.atan2(prey.x - m.x, prey.z - m.z);
+  m.patrolSpeed = 0;
+
+  prey.status = 'catching';
+  prey.swimming = false;
+  prey.catchTimer = TALLMAN_GRAB_TIME + TALLMAN_HOLD_TIME;
+  prey.health = 0;
+  prey.grounded = false;
+  prey.standingSlabId = null;
+  prey.vx = 0;
+  prey.vy = 0;
+  prey.vz = 0;
+  prey.deaths += 1;
+  state.events.push({ type: 'tallman_grab', monsterId: m.id, playerId: prey.id, x: prey.x, y: 0, z: prey.z });
+}
+
+function updateTallMan(state: SimulationState, m: MonsterState, dt: number, canAct: boolean): void {
+  m.y = 0;
+  const prey = m.targetPlayerId ? state.players.find((p) => p.id === m.targetPlayerId) ?? null : null;
+
+  // Anyone in the water within sight? Drop everything and go.
+  if (canAct && (m.mode === 'patrol' || m.mode === 'staring' || m.mode === 'hunting')) {
+    const swimmer = nearestSwimmer(state, m);
+    if (swimmer && !(m.mode === 'hunting' && swimmer.id === m.targetPlayerId)) {
+      // While already hunting someone still in the water, only switch to someone clearly closer
+      const keep =
+        m.mode === 'hunting' &&
+        prey !== null &&
+        prey.status === 'alive' &&
+        !!prey.swimming &&
+        Math.hypot(prey.x - m.x, prey.z - m.z) < Math.hypot(swimmer.x - m.x, swimmer.z - m.z) + 6;
+      if (!keep) {
+        state.events.push({ type: 'tallman_hunt', monsterId: m.id, playerId: swimmer.id, x: m.x, y: 0, z: m.z });
+        m.mode = 'hunting';
+        m.targetPlayerId = swimmer.id;
+      }
+    }
+  }
+
+  switch (m.mode) {
+    case 'hunting': {
+      const target = m.targetPlayerId ? state.players.find((p) => p.id === m.targetPlayerId) : undefined;
+      if (!target || target.status !== 'alive' || !target.swimming || !canAct) {
+        // Got away onto land (or someone else got them): stand there and stare
+        m.mode = 'staring';
+        m.actionTimer = TALLMAN_STARE_TIME;
+        if (target) {
+          m.strikeX = target.x;
+          m.strikeZ = target.z;
+        }
+        break;
+      }
+      m.strikeX = target.x;
+      m.strikeZ = target.z;
+      const close = Math.hypot(target.x - m.x, target.z - m.z) < TALLMAN_LUNGE_RANGE;
+      const d = stepTallMan(m, target.x, target.z, close ? TALLMAN_LUNGE_SPEED : TALLMAN_RUSH_SPEED, TALLMAN_TURN_HUNT, dt);
+      if (d <= TALLMAN_REACH) tallManGrab(state, m, target);
+      break;
+    }
+    case 'grabbing': {
+      m.actionTimer -= dt;
+      m.patrolSpeed = 0;
+      const k = 1 - Math.max(0, m.actionTimer) / TALLMAN_GRAB_TIME;
+      if (prey && prey.status === 'catching') holdPrey(prey, m.strikeX, -0.6 + k * 1.2, m.strikeZ);
+      if (m.actionTimer <= 0) {
+        m.mode = 'devouring';
+        m.actionTimer = TALLMAN_HOLD_TIME;
+      }
+      break;
+    }
+    case 'devouring': {
+      m.actionTimer -= dt;
+      const k = 1 - Math.max(0, m.actionTimer) / TALLMAN_HOLD_TIME;
+      const e = k * k * (3 - 2 * k);
+      // Lifted up in front of his face
+      const reach = THREE_LERP(Math.hypot(m.strikeX - m.x, m.strikeZ - m.z), TALLMAN_HEIGHT * 0.08, e);
+      const hx = m.x + Math.sin(m.yaw) * reach;
+      const hz = m.z + Math.cos(m.yaw) * reach;
+      // Up to his mouth (~88% of his height, minus what is under the water)
+      const hy = THREE_LERP(0.6, TALLMAN_HEIGHT * (0.88 - TALLMAN_SUBMERGE), Math.min(1, e * 1.6));
+      if (prey && prey.status === 'catching') holdPrey(prey, hx, hy, hz);
+      if (m.actionTimer <= 0) {
+        state.events.push({ type: 'tallman_kill', monsterId: m.id, playerId: prey?.id, x: hx, y: hy, z: hz });
+        m.mode = 'staring';
+        m.actionTimer = TALLMAN_STARE_TIME * 0.6;
+        m.targetPlayerId = null;
+      }
+      break;
+    }
+    case 'stunned': {
+      m.actionTimer -= dt;
+      m.patrolSpeed = Math.max(0, m.patrolSpeed - dt * 6);
+      if (m.actionTimer <= 0) {
+        m.mode = 'patrol';
+        m.actionTimer = 0;
+        pickTallManWander(state, m);
+      }
+      break;
+    }
+    case 'staring': {
+      m.actionTimer -= dt;
+      m.patrolSpeed = Math.max(0, m.patrolSpeed - dt * 4);
+      turnToward(m, Math.atan2(m.strikeX - m.x, m.strikeZ - m.z), dt * 2);
+      if (m.actionTimer <= 0) {
+        m.mode = 'patrol';
+        m.actionTimer = 0;
+        m.targetPlayerId = null;
+        pickTallManWander(state, m);
+      }
+      break;
+    }
+    default: {
+      // Wandering: wade to a spot, stand a while, pick another
+      m.mode = 'patrol';
+      if (m.actionTimer > 0) {
+        m.actionTimer -= dt;
+        m.patrolSpeed = Math.max(0, m.patrolSpeed - dt * 2);
+        if (m.actionTimer <= 0) pickTallManWander(state, m);
+        break;
+      }
+      // Long strides to catch up when the players have moved on; slow wading when near
+      const far = Math.hypot(m.homeX - m.x, m.homeZ - m.z) > 35;
+      const d = stepTallMan(m, m.homeX, m.homeZ, far ? TALLMAN_WALK_SPEED * 2.8 : TALLMAN_WALK_SPEED, TALLMAN_TURN_WANDER * (far ? 1.6 : 1), dt);
+      if (d < 2) m.actionTimer = 1.5 + hash01(state.tick * 0.031 + m.patrolPhase) * 2.5;
+      break;
+    }
+  }
+
+  // Stay in the lake
+  const halfW = state.map.lakeWidth * 0.5 - 4;
+  m.x = clamp(m.x, -halfW, halfW);
+  m.z = clamp(m.z, 4, state.map.courseLength - 4);
 }
 
 function turnToward(m: MonsterState, yaw: number, k: number): void {

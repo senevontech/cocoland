@@ -4,11 +4,14 @@ import type { BotDifficulty, GameMode, MapId } from '@shared/types';
 import { SoundEngine } from './audio/SoundEngine';
 import { MonsterAssets } from './engine/MonsterAssets';
 import { SerpentAssets } from './engine/SerpentAssets';
+import { TallManAssets } from './engine/TallManAssets';
+import { TALLMEN_RULES } from '@shared/simulation';
 import { GameEngine } from './game/GameEngine';
 import { LocalSession, type LocalMatchOptions } from './game/LocalSession';
 import { OnlineSession } from './game/OnlineSession';
 import { isTouchDevice, TouchControls } from './game/TouchControls';
 import { UIManager } from './ui/UIManager';
+import { HudContrast } from './engine/HudContrast';
 import type { SimulationState } from '@shared/types';
 import { HARPOON_COOLDOWN, SHOVE_COOLDOWN } from '@shared/simulation';
 
@@ -17,8 +20,12 @@ const uiRoot = document.getElementById('ui-root')!;
 
 const engine = new GameEngine(viewport);
 // Start fetching the monster model right away so it is ready before the first match
-void MonsterAssets.load();
-void SerpentAssets.load();
+if (TALLMEN_RULES) {
+  void TallManAssets.load();
+} else {
+  void MonsterAssets.load();
+  void SerpentAssets.load();
+}
 // Audio: the first gesture anywhere unlocks playback (mobile / autoplay rules) and warms the SFX cache
 const unlockAudio = () => {
   SoundEngine.unlock();
@@ -36,6 +43,9 @@ let highQuality = !touchMode;
 engine.applyQuality(highQuality);
 let onlineLocalPlayerId: string | null = null;
 let touchControls: TouchControls | null = null;
+
+// HUD text flips light/dark to match the scene behind each panel (sampled ~2x per second)
+const hudContrast = new HudContrast(touchMode ? 600 : 450);
 
 type LockableOrientation = ScreenOrientation & { lock?: (o: string) => Promise<void> };
 
@@ -136,7 +146,7 @@ function backdropLoop(now: number): void {
   requestAnimationFrame(backdropLoop);
   const dt = Math.min(0.05, (now - lastBackdropTime) / 1000);
   lastBackdropTime = now;
-  if (menuBackdropActive && !localSession) {
+  if (menuBackdropActive && !localSession && !ui.coversViewport) {
     engine.renderIdleBackdrop(dt);
   }
   if (touchControls) {
@@ -284,6 +294,12 @@ const ui = new UIManager(uiRoot, {
     return highQuality;
   },
 });
+
+engine.onAfterRender = (renderer) => {
+  if (ui.currentScreen !== 'hud') return;
+  const luma = hudContrast.sample(renderer, performance.now());
+  if (luma) ui.setHudContrast(luma);
+};
 
 engine.attachCameraControls((mode) => {
   ui.setCameraMode(mode);

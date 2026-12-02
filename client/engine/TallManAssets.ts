@@ -1,0 +1,124 @@
+import * as THREE from 'three';
+import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { DRACOLoader } from 'three/examples/jsm/loaders/DRACOLoader.js';
+
+/**
+ * TEST MODEL: "tall man" (custom Blender model, Draco-compressed).
+ * Loaded alongside the existing monsters; nothing else depends on it.
+ */
+export interface TallManTemplate {
+  /** Pivot group: feet at y=0, centred on x/z, 1 unit tall (multiply by wanted height) */
+  scene: THREE.Group;
+  clips: THREE.AnimationClip[];
+}
+
+const MODEL_URL = '/models/tall-man.glb';
+
+/** Shared Draco decoder (files copied from three/examples/jsm/libs/draco/gltf into /public/draco). */
+let draco: DRACOLoader | null = null;
+export function createGLTFLoader(): GLTFLoader {
+  if (!draco) {
+    draco = new DRACOLoader();
+    draco.setDecoderPath('/draco/');
+  }
+  return new GLTFLoader().setDRACOLoader(draco);
+}
+
+type Listener = (t: TallManTemplate) => void;
+
+class TallManAssetsImpl {
+  public template: TallManTemplate | null = null;
+  private loading: Promise<TallManTemplate | null> | null = null;
+  private readonly listeners = new Set<Listener>();
+
+  public load(): Promise<TallManTemplate | null> {
+    if (!this.loading) {
+      this.loading = createGLTFLoader()
+        .loadAsync(MODEL_URL)
+        .then((gltf) => {
+          this.template = this.prepare(gltf.scene, gltf.animations);
+          for (const l of this.listeners) l(this.template);
+          this.listeners.clear();
+          return this.template;
+        })
+        .catch((err) => {
+          console.warn('Tall man model failed to load', err);
+          return null;
+        });
+    }
+    return this.loading;
+  }
+
+  public onReady(listener: Listener): () => void {
+    if (this.template) {
+      listener(this.template);
+      return () => {};
+    }
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  private prepare(model: THREE.Group, animations: THREE.AnimationClip[]): TallManTemplate {
+    model.traverse((o) => {
+      const mesh = o as THREE.Mesh;
+      if (!mesh.isMesh) return;
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      mesh.frustumCulled = false; // skinned bounds don't follow the animation
+      const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+      for (const m of mats) this.restyle(m as THREE.MeshStandardMaterial);
+    });
+    // The Blender scene is offset from the origin: re-centre it so the feet sit at (0,0,0)
+    model.updateMatrixWorld(true);
+    const box = new THREE.Box3().setFromObject(model);
+    const centre = box.getCenter(new THREE.Vector3());
+    model.position.set(-centre.x, -box.min.y, -centre.z);
+    const height = Math.max(0.001, box.max.y - box.min.y);
+    const inner = new THREE.Group();
+    inner.add(model);
+    inner.scale.setScalar(1 / height);
+    const pivot = new THREE.Group();
+    pivot.add(inner);
+    return { scene: pivot, clips: animations };
+  }
+
+  /**
+   * The export points the roughness slot at the magenta colour texture (green = 0 → mirror
+   * smooth), which made him reflect the bright sky and read as white. Drop those maps and
+   * tint each material; the body texture's painted veins still multiply through.
+   */
+  private restyle(m: THREE.MeshStandardMaterial): void {
+    if (!m.isMeshStandardMaterial) return;
+    const look = LOOK[m.name];
+    if (!look) return;
+    m.roughnessMap = null;
+    m.metalnessMap = null;
+    m.metalness = 0;
+    m.roughness = look.roughness;
+    m.color.set(look.color);
+    m.envMapIntensity = look.env ?? 0.3;
+    if (look.emissive) {
+      m.emissive.set(look.emissive);
+      m.emissiveIntensity = look.emissiveIntensity ?? 1;
+      m.toneMapped = false;
+    }
+    m.needsUpdate = true;
+  }
+}
+
+/**
+ * Per-material look, keyed by the Blender material name. `color` multiplies the texture
+ * (where there is one), so darker = dirtier. Tweak freely.
+ */
+const LOOK: Record<string, { color: string; roughness: number; env?: number; emissive?: string; emissiveIntensity?: number }> = {
+  // Skin: waterlogged grey-brown, damp sheen
+  CUERPO: { color: '#7a6f66', roughness: 0.55, env: 0.35 },
+  // Claws / nails: yellowed horn
+  GARRAS: { color: '#6b5636', roughness: 0.4 },
+  // Cloth / rags: filthy, soaked
+  TELA: { color: '#2b1d06ff', roughness: 0.9, env: 0.15 },
+  // Eyes: cold pinprick glow
+  'Material.004': { color: '#000000', roughness: 0.2, emissive: '#d8ecff', emissiveIntensity: 3 },
+};
+
+export const TallManAssets = new TallManAssetsImpl();

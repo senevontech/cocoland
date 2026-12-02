@@ -43,6 +43,10 @@ export class GameEngine {
 
   private world: WorldRenderer | null = null;
   private monsters: MonsterSystem | null = null;
+  private readonly wadeTimers = new Map<string, number>();
+  /** Players currently drawn in a tall man's hands (their avatar is posed by him) */
+  private readonly heldPrey = new Set<string>();
+  private readonly preyPos = new THREE.Vector3();
   private particles: ParticleSystem;
   private avatars = new Map<string, AvatarMesh>();
   private localPlayerId: string | null = null;
@@ -60,6 +64,8 @@ export class GameEngine {
   private readonly harpoonMat = new THREE.MeshStandardMaterial({ color: '#3b3530', metalness: 0.6, roughness: 0.4 });
   private serpentRippleTimer = 0;
   public readonly isTouch = isTouchDevice();
+  /** Runs right after each frame is drawn, while the framebuffer can still be read. */
+  public onAfterRender: ((renderer: THREE.WebGLRenderer) => void) | null = null;
 
   constructor(private readonly container: HTMLElement) {
     this.renderer = new THREE.WebGLRenderer({
@@ -176,6 +182,8 @@ export class GameEngine {
       this.monsters.dispose();
       this.monsters = null;
     }
+    this.wadeTimers.clear();
+    this.heldPrey.clear();
     for (const avatar of this.avatars.values()) {
       this.scene.remove(avatar.group);
     }
@@ -228,8 +236,10 @@ export class GameEngine {
 
     if (this.monsters) {
       this.monsters.sync(monsters, dt, this.cameraController.camera.position);
+      this.placeTallManPrey(monsters, players);
     }
 
+    this.updateTallManWake(monsters, dt);
     this.syncStrikeMarkers(monsters);
     this.updateSerpentWake(monsters, dt);
     this.updateHarpoons(dt);
@@ -263,6 +273,65 @@ export class GameEngine {
     }
     this.particles.update(dt);
     this.renderFrame();
+  }
+
+  /** Draws each caught player in their tall man's hands, then in his mouth, then gone. */
+  private placeTallManPrey(monsters: MonsterState[], players: PlayerState[]): void {
+    const held = new Set<string>();
+    for (const m of monsters) {
+      if (m.kind !== 'tallman' || !m.targetPlayerId) continue;
+      if (m.mode !== 'grabbing' && m.mode !== 'devouring') continue;
+      const avatar = this.avatars.get(m.targetPlayerId);
+      const tm = this.monsters?.getTallMan(m.id);
+      if (!avatar || !tm) continue;
+      held.add(m.targetPlayerId);
+      const place = tm.placePrey(m, avatar.group.position, this.preyPos);
+      avatar.group.position.copy(this.preyPos);
+      avatar.group.scale.setScalar(Math.max(0.0001, place.scale));
+      if (place.bite) {
+        const isLocal = m.targetPlayerId === this.localPlayerId;
+        const mouth = tm.mouthPosition(this.preyPos);
+        SoundEngine.playMonsterChomp();
+        SoundEngine.playBite();
+        this.particles.emitSplash(mouth.x, mouth.y, mouth.z, 30, 0.9);
+        if (isLocal) {
+          this.cameraController.triggerShake(0.9);
+          vibrate([120, 40, 220]);
+        }
+      }
+    }
+    // Swallowed players stay hidden until they are back in play (respawn), then return to normal size
+    for (const id of this.heldPrey) {
+      if (held.has(id)) continue;
+      const p = players.find((pl) => pl.id === id);
+      if (p && p.status === 'catching') {
+        held.add(id);
+        continue;
+      }
+      this.avatars.get(id)?.group.scale.setScalar(1);
+    }
+    this.heldPrey.clear();
+    for (const id of held) this.heldPrey.add(id);
+  }
+
+  /** Ripples and spray around the tall men's legs as they wade (more when they run). */
+  private updateTallManWake(monsters: MonsterState[], dt: number): void {
+    if (!this.world) return;
+    for (const m of monsters) {
+      if (m.kind !== 'tallman') continue;
+      const moving = m.patrolSpeed > 0.25;
+      let t = (this.wadeTimers.get(m.id) ?? 0) - dt;
+      if (t <= 0) {
+        t = moving ? Math.max(0.12, 0.55 - m.patrolSpeed * 0.06) : 1.4;
+        // Alternate legs, roughly shoulder width apart
+        const side = Math.random() < 0.5 ? -1 : 1;
+        const x = m.x + Math.cos(m.yaw) * side * 1.1;
+        const z = m.z - Math.sin(m.yaw) * side * 1.1;
+        this.world.water.addSplashRipple(x, z, moving ? 0.6 + m.patrolSpeed * 0.08 : 0.35);
+        if (m.patrolSpeed > 3) this.particles.emitSplash(x, 0, z, 8, 0.8);
+      }
+      this.wadeTimers.set(m.id, t);
+    }
   }
 
   /** Water churning around the serpent while it hauls itself out or slides back under. */
@@ -409,6 +478,7 @@ export class GameEngine {
 
   private renderFrame(): void {
     this.renderer.render(this.scene, this.cameraController.camera);
+    this.onAfterRender?.(this.renderer);
   }
 
   private processVisualEvents(events: SimEvent[]): void {
@@ -500,6 +570,36 @@ export class GameEngine {
           }
           break;
         }
+        case 'swim_start':
+          SoundEngine.playSplash();
+          this.world?.water.addSplashRipple(ev.x, ev.z, 1.0);
+          this.particles.emitSplash(ev.x, 0, ev.z, 24, 1.0);
+          if (isLocal) this.cameraController.triggerShake(0.18);
+          break;
+        case 'tallman_hunt': {
+          const cam = this.cameraController.camera.position;
+          const d = Math.hypot(cam.x - ev.x, cam.z - ev.z);
+          if (isLocal || d < 60) SoundEngine.playSerpentRise(isLocal ? 1 : Math.max(0.3, 1 - d / 60));
+          if (isLocal) vibrate([30, 50, 30]);
+          break;
+        }
+        case 'tallman_grab': {
+          SoundEngine.playSerpentStrike();
+          this.world?.water.addSplashRipple(ev.x, ev.z, 2.0);
+          this.particles.emitSplash(ev.x, 0, ev.z, 50, 1.8);
+          const cam = this.cameraController.camera.position;
+          if (isLocal) {
+            this.cameraController.triggerShake(0.8);
+            vibrate([200, 60, 300]);
+          } else if (Math.hypot(cam.x - ev.x, cam.z - ev.z) < 30) {
+            this.cameraController.triggerShake(0.3);
+          }
+          break;
+        }
+        case 'tallman_kill':
+          SoundEngine.playSerpentKill();
+          if (isLocal) this.cameraController.triggerShake(0.6);
+          break;
         case 'serpent_kill':
           SoundEngine.playSerpentKill();
           this.particles.emitSplash(ev.x, Math.max(0, ev.y), ev.z, 50, 1.8);

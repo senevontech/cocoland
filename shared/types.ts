@@ -137,8 +137,8 @@ export interface MonsterState {
   patrolRadiusZ: number;
   patrolSpeed: number;
   patrolPhase: number;
-  /** 'angler' (default) = the regular lake monsters; 'serpent' = the Deep One */
-  kind?: 'angler' | 'serpent';
+  /** 'angler' (default) = the regular lake monsters; 'serpent' = the Deep One; 'tallman' = the wading giants */
+  kind?: 'angler' | 'serpent' | 'tallman';
   mode:
     | 'patrol'
     | 'surging'
@@ -159,8 +159,15 @@ export interface MonsterState {
     | 'sinking'
     /** Provoked: an instant, unavoidable lunge */
     | 'striking'
-    /** Dragging its prey under */
-    | 'devouring';
+    /** Dragging its prey under (tall man: holding its prey up) */
+    | 'devouring'
+    // --- Tall man only (also uses 'patrol' = wandering, 'stunned', 'devouring') ---
+    /** Rushing at a swimmer */
+    | 'hunting'
+    /** Reaching down to snatch a swimmer */
+    | 'grabbing'
+    /** Prey escaped onto land (or was eaten): standing, staring */
+    | 'staring';
   targetPlayerId: string | null;
   actionTimer: number;
   jawOpen: number; // 0..1
@@ -219,6 +226,8 @@ export interface PlayerState {
   /** Brief invulnerability after a hit */
   hurtGrace: number;
   harpoonCooldown: number;
+  /** In the water, swimming (tall-men rules): only climbing out makes you safe */
+  swimming?: boolean;
   lastProcessedInputSeq: number;
 }
 
@@ -247,7 +256,15 @@ export type SimEventType =
   | 'vent_warn'
   | 'vent_erupt'
   | 'gust_warn'
-  | 'gust';
+  | 'gust'
+  /** A player fell into the water and is swimming */
+  | 'swim_start'
+  /** A tall man spotted a swimmer and is rushing them (playerId = prey) */
+  | 'tallman_hunt'
+  /** A tall man snatched playerId out of the water */
+  | 'tallman_grab'
+  /** ...and finished them */
+  | 'tallman_kill';
 
 export interface SimEvent {
   type: SimEventType;
