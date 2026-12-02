@@ -4,7 +4,19 @@ services:
     runtime: static
     buildCommand: pnpm install --frozen-lockfile && pnpm run build
     staticPublishPath: dist
+    # Online play runs on Senevon's Supabase project (Realtime + accounts): no game server.
+    envVars:
+      - key: VITE_SUPABASE_URL
+        sync: false
+      - key: VITE_SUPABASE_ANON_KEY
+        sync: false
+      - key: VITE_SENEVON_URL
+        value: https://games.senevon.in
     routes:
       - type: rewrite
         source: /*
         destination: /index.html
+    headers:
+      - path: /assets/*
+        name: Cache-Control
+        value: public, max-age=31536000, immutable

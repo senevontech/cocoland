@@ -12,6 +12,7 @@ import { OnlineSession } from './game/OnlineSession';
 import { isTouchDevice, TouchControls } from './game/TouchControls';
 import { UIManager } from './ui/UIManager';
 import { HudContrast } from './engine/HudContrast';
+import { account, initAccount } from './net/account';
 import type { SimulationState } from '@shared/types';
 import { HARPOON_COOLDOWN, SHOVE_COOLDOWN } from '@shared/simulation';
 
@@ -41,7 +42,6 @@ let menuBackdropActive = true;
 const touchMode = isTouchDevice();
 let highQuality = !touchMode;
 engine.applyQuality(highQuality);
-let onlineLocalPlayerId: string | null = null;
 let touchControls: TouchControls | null = null;
 
 // HUD text flips light/dark to match the scene behind each panel (sampled ~2x per second)
@@ -164,67 +164,63 @@ function stopActiveMatches(): void {
     localSession.stop();
     localSession = null;
   }
-  onlineSession?.stopRenderLoop();
+  onlineSession?.stopMatch();
 }
+
+function startOffline(opts: LocalMatchOptions): void {
+  stopActiveMatches();
+  menuBackdropActive = false;
+  lastOfflineOpts = opts;
+  ui.showHud();
+  localSession = new LocalSession(engine, opts, {
+    onHudUpdate: hudUpdate,
+    onBanner: (text, tone, ms) => ui.showBanner(text, tone, ms),
+    onMatchEnd: (winnerId, coopSuccess, reason, rankings) => {
+      ui.showResults(winnerId, coopSuccess, reason, rankings, null);
+    },
+  });
+  localSession.start();
+  engine.requestPointerLock();
+}
+
+/** Leave any room / queue and go back to the menu (optionally with a message). */
+function backToMenu(error?: string): void {
+  stopActiveMatches();
+  onlineSession?.leaveRoom();
+  loadMenuBackdrop();
+  ui.showMenu();
+  if (error) ui.setError(error);
+}
+
+let lastQuickPlay: { name: string; color: string } | null = null;
 
 const ui = new UIManager(uiRoot, {
   onStartOffline: (opts) => {
     if (isOrientationBlocked()) return;
     SoundEngine.unlock();
     enterMobileFullscreen();
-    stopActiveMatches();
-    menuBackdropActive = false;
-    lastOfflineOpts = opts;
-    ui.showHud();
-
-    localSession = new LocalSession(engine, opts, {
-      onHudUpdate: hudUpdate,
-      onBanner: (text, tone, ms) => ui.showBanner(text, tone, ms),
-      onMatchEnd: (winnerId, coopSuccess, reason, rankings) => {
-        ui.showResults(winnerId, coopSuccess, reason, rankings, false);
-      },
-    });
-    localSession.start();
-    engine.requestPointerLock();
+    startOffline(opts);
   },
 
-  onQuickPlay: async (name, color) => {
+  onQuickPlay: (name, color) => {
     SoundEngine.unlock();
-    try {
-      const online = await ensureOnlineConnected();
-      online.quickPlay(name, color);
-    } catch (err) {
-      ui.setError((err as Error).message);
-    }
+    lastQuickPlay = { name, color };
+    online().quickPlay(account.state.userId, name, color);
   },
 
-  onCreateRoom: async (opts) => {
+  onCancelQueue: () => backToMenu(),
+
+  onCreateRoom: (opts) => {
     SoundEngine.unlock();
-    try {
-      const online = await ensureOnlineConnected();
-      online.createRoom(opts);
-    } catch (err) {
-      ui.setError((err as Error).message);
-    }
+    online().createRoom({ ...opts, userId: account.state.userId });
   },
 
-  onJoinRoom: async (code, name, color) => {
+  onJoinRoom: (code, name, color) => {
     SoundEngine.unlock();
-    try {
-      const online = await ensureOnlineConnected();
-      online.joinRoom(code, name, color);
-    } catch (err) {
-      ui.setError((err as Error).message);
-    }
+    online().joinRoom(code, account.state.userId, name, color);
   },
 
-  onUpdateLobby: (settings: {
-    mode: GameMode;
-    mapId: MapId;
-    botCount: number;
-    botDifficulty: BotDifficulty;
-    isPublic: boolean;
-  }) => {
+  onUpdateLobby: (settings) => {
     onlineSession?.updateLobby(settings);
   },
 
@@ -234,46 +230,29 @@ const ui = new UIManager(uiRoot, {
     onlineSession?.startMatch();
   },
 
-  onLeaveLobby: () => {
-    onlineSession?.leaveRoom();
-    loadMenuBackdrop();
-    ui.showMenu();
-  },
+  onLeaveLobby: () => backToMenu(),
 
-  onExitMatch: () => {
-    stopActiveMatches();
-    onlineSession?.leaveRoom();
-    loadMenuBackdrop();
-    ui.showMenu();
-  },
+  onExitMatch: () => backToMenu(),
 
   onPlayAgain: () => {
     enterMobileFullscreen();
-    if (onlineSession && onlineSession.getLobby()) {
-      onlineSession.stopRenderLoop();
+    const session = onlineSession;
+    if (session?.isQueue && lastQuickPlay) {
+      // public match: back into the queue for a fresh one
+      session.leaveRoom();
       loadMenuBackdrop();
-      const lobby = onlineSession.getLobby()!;
-      const localPlayer = lobby.players.find((p) => p.name === lastOfflineOpts?.playerName) ?? lobby.players[0];
-      ui.showLobby(lobby, onlineLocalPlayerId ?? localPlayer?.id ?? '');
+      session.quickPlay(account.state.userId, lastQuickPlay.name, lastQuickPlay.color);
       return;
     }
-    if (lastOfflineOpts) {
-      stopActiveMatches();
-      menuBackdropActive = false;
-      ui.showHud();
-      localSession = new LocalSession(engine, lastOfflineOpts, {
-        onHudUpdate: hudUpdate,
-        onBanner: (text, tone, ms) => ui.showBanner(text, tone, ms),
-        onMatchEnd: (winnerId, coopSuccess, reason, rankings) => {
-          ui.showResults(winnerId, coopSuccess, reason, rankings, false);
-        },
-      });
-      localSession.start();
-      engine.requestPointerLock();
-    } else {
+    const lobby = session?.getLobby();
+    if (session && lobby) {
+      session.stopMatch();
       loadMenuBackdrop();
-      ui.showMenu();
+      ui.showLobby(lobby, session.localPlayerId ?? '');
+      return;
     }
+    if (lastOfflineOpts) startOffline(lastOfflineOpts);
+    else backToMenu();
   },
 
   onRequestPointerLock: () => {
@@ -313,37 +292,39 @@ if (touchMode) {
 }
 setupOrientationGuard();
 
-async function ensureOnlineConnected(): Promise<OnlineSession> {
-  if (!onlineSession) {
-    onlineSession = new OnlineSession(engine, {
-      onConnected: () => {},
-      onDisconnected: (reason) => {
-        menuBackdropActive = true;
-        ui.setError(reason);
-        ui.showMenu();
-        loadMenuBackdrop();
-      },
-      onError: (msg) => ui.setError(msg),
-      onLobbyUpdate: (lobby, localId) => {
-        menuBackdropActive = true;
-        onlineLocalPlayerId = localId;
-        ui.showLobby(lobby, localId);
-      },
-      onMatchStart: () => {
-        stopActiveMatches();
-        menuBackdropActive = false;
-        ui.showHud();
-        engine.requestPointerLock();
-      },
-      onHudUpdate: hudUpdate,
-      onBanner: (text, tone, ms) => ui.showBanner(text, tone, ms),
-      onMatchEnd: (winnerId, coopSuccess, reason, rankings) => {
-        ui.showResults(winnerId, coopSuccess, reason, rankings, true);
-      },
-    });
-  }
-  await onlineSession.connect();
+function online(): OnlineSession {
+  onlineSession ??= new OnlineSession(engine, {
+    onDisconnected: (reason) => backToMenu(reason),
+    onError: (msg) => ui.setError(msg),
+    onLobbyUpdate: (lobby, localId) => {
+      if (ui.currentScreen === 'hud' || ui.currentScreen === 'results') return;
+      menuBackdropActive = true;
+      ui.showLobby(lobby, localId);
+    },
+    onQueueUpdate: (queue) => {
+      menuBackdropActive = true;
+      ui.setLocalPlayerId(onlineSession?.localPlayerId ?? null);
+      ui.showQueue(queue);
+    },
+    onMatchStart: () => {
+      if (localSession) {
+        localSession.stop();
+        localSession = null;
+      }
+      menuBackdropActive = false;
+      ui.showHud();
+      engine.requestPointerLock();
+    },
+    onHudUpdate: hudUpdate,
+    onBanner: (text, tone, ms) => ui.showBanner(text, tone, ms),
+    onMatchEnd: (winnerId, coopSuccess, reason, rankings) => {
+      ui.showResults(winnerId, coopSuccess, reason, rankings, onlineSession?.isQueue ? 'mm' : 'room');
+    },
+  });
   return onlineSession;
 }
+
+// Sign-in: swap a #senevon_code from games.senevon.in for a session, or restore a stored one
+void initAccount();
 
 loadMenuBackdrop();

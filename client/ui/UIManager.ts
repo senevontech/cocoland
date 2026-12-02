@@ -23,9 +23,16 @@ import type { CameraViewMode } from '../engine/CameraController';
 import { isTouchDevice } from '../game/TouchControls';
 import { SoundEngine } from '../audio/SoundEngine';
 import type { HudLuma, HudZone } from '../engine/HudContrast';
+import type { QueueState } from '../game/OnlineSession';
+import { account } from '../net/account';
+import { isOnlineConfigured } from '../net/supabase';
 
-/** Online play needs the WebSocket server; static builds hide it unless VITE_ENABLE_ONLINE=true. */
-const ONLINE_ENABLED = import.meta.env.DEV || import.meta.env.VITE_ENABLE_ONLINE === 'true';
+export type PlayType = 'offline' | 'online' | 'room';
+const PLAY_TYPES: Array<{ id: PlayType; num: string; name: string; desc: string; sub: string }> = [
+  { id: 'offline', num: '01', name: 'Offline', desc: 'vs bots', sub: 'Leap slab to slab. Touch the water and the lake monsters come for you.' },
+  { id: 'online', num: '02', name: 'Online', desc: 'random players', sub: 'Get matched with players from anywhere. Bots fill the empty seats.' },
+  { id: 'room', num: '03', name: 'Room', desc: 'play with a code', sub: 'Make a private room and share its code, or join a friend’s.' },
+];
 
 export const AVATAR_COLORS = [
   '#38bdf8',
@@ -62,23 +69,17 @@ export interface UIHandlers {
     botDifficulty: BotDifficulty;
   }) => void;
   onQuickPlay: (name: string, color: string) => void;
+  onCancelQueue: () => void;
   onCreateRoom: (opts: {
     name: string;
     color: string;
-    isPublic: boolean;
     mode: GameMode;
     mapId: MapId;
     botCount: number;
     botDifficulty: BotDifficulty;
   }) => void;
   onJoinRoom: (code: string, name: string, color: string) => void;
-  onUpdateLobby: (opts: {
-    mode: GameMode;
-    mapId: MapId;
-    botCount: number;
-    botDifficulty: BotDifficulty;
-    isPublic: boolean;
-  }) => void;
+  onUpdateLobby: (opts: { mode: GameMode; mapId: MapId; botCount: number; botDifficulty: BotDifficulty }) => void;
   onStartOnlineMatch: () => void;
   onLeaveLobby: () => void;
   onExitMatch: () => void;
@@ -90,7 +91,12 @@ export interface UIHandlers {
 }
 
 export class UIManager {
-  private screen: 'menu' | 'lobby' | 'hud' | 'results' = 'menu';
+  private screen: 'menu' | 'lobby' | 'queue' | 'hud' | 'results' = 'menu';
+  private playType: PlayType = 'offline';
+  /** The player typed a name, so a Senevon profile name no longer replaces it */
+  private nameEdited = false;
+  private queue: QueueState | null = null;
+  private queueTimer = 0;
   private animatedScreen: string | null = null;
   private playerName = 'Explorer';
   private playerColor = AVATAR_COLORS[0];
@@ -98,7 +104,6 @@ export class UIManager {
   private selectedMap: MapId = 'emerald_lagoon';
   private botCount = 4;
   private botDifficulty: BotDifficulty = 'normal';
-  private roomPublic = false;
   private joinCodeInput = '';
   private errorMessage = '';
   private lobby: LobbyState | null = null;
@@ -146,7 +151,6 @@ export class UIManager {
 
   /** Phones / short landscape screens get a compact one-screen menu */
   private compact = false;
-  private compactOnline = false;
 
   constructor(
     private readonly root: HTMLElement,
@@ -154,12 +158,16 @@ export class UIManager {
   ) {
     this.compact = this.isCompact();
     document.documentElement.classList.toggle('gfx-high', this.highQuality);
+    account.onChange((s) => {
+      if (s.name && !this.nameEdited) this.playerName = s.name;
+      if (this.screen === 'menu') this.renderMenu();
+    });
     this.renderMenu();
     // UI feedback: confirm chime on match-starting buttons, soft click on everything else
     this.root.addEventListener('click', (e) => {
       const btn = (e.target as Element | null)?.closest?.('button');
       if (!btn) return;
-      const starts = ['btn-play-offline', 'btn-start-online', 'btn-play-again', 'btn-quick-play'];
+      const starts = ['btn-play-offline', 'btn-start-online', 'btn-play-again', 'btn-quick-play', 'btn-create-private', 'btn-join-room'];
       if (starts.includes(btn.id)) SoundEngine.playUiSelect();
       else SoundEngine.playUiClick();
     });
@@ -176,7 +184,7 @@ export class UIManager {
     return this.touchMode || window.matchMedia('(max-height: 560px), (max-width: 760px)').matches;
   }
 
-  public get currentScreen(): 'menu' | 'lobby' | 'hud' | 'results' {
+  public get currentScreen(): 'menu' | 'lobby' | 'queue' | 'hud' | 'results' {
     return this.screen;
   }
 
@@ -237,6 +245,7 @@ export class UIManager {
   }
 
   public showLobby(lobby: LobbyState, localPlayerId: string): void {
+    this.stopQueueTimer();
     this.lobby = lobby;
     this.localPlayerId = localPlayerId;
     this.errorMessage = '';
@@ -245,6 +254,7 @@ export class UIManager {
   }
 
   public showHud(): void {
+    this.stopQueueTimer();
     this.screen = 'hud';
     this.animatedScreen = 'hud';
     this.errorMessage = '';
@@ -253,6 +263,7 @@ export class UIManager {
   }
 
   public showMenu(): void {
+    this.stopQueueTimer();
     this.screen = 'menu';
     this.lobby = null;
     this.renderMenu();
@@ -263,8 +274,9 @@ export class UIManager {
     coopSuccess: boolean | null,
     reason: string,
     rankings: PlayerRanking[],
-    isOnline: boolean
+    online: 'room' | 'mm' | null
   ): void {
+    this.stopQueueTimer();
     this.screen = 'results';
     const winner = rankings.find((r) => r.id === winnerId);
     const localId = this.localPlayerIdForResults(rankings);
@@ -324,7 +336,7 @@ export class UIManager {
           </div>
 
           <footer class="sheet-foot" style="grid-template-columns: 1fr auto;">
-            <button id="btn-play-again" class="btn btn-primary btn-lg">${isOnline ? 'Return to lobby' : 'Play again'} <span class="arrow">→</span></button>
+            <button id="btn-play-again" class="btn btn-primary btn-lg">${online === 'room' ? 'Return to lobby' : online === 'mm' ? 'Find another match' : 'Play again'} <span class="arrow">→</span></button>
             <button id="btn-back-menu" class="btn btn-lg">Menu</button>
           </footer>
         </div>
@@ -346,29 +358,198 @@ export class UIManager {
     return this.localPlayerId;
   }
 
+  // ================================================================== menu
+
+  private diffBars(label: string): string {
+    const level = DIFF_LEVEL[label];
+    if (!level) return `<span>${this.esc(label)}</span><span>??</span>`;
+    return `<span>${this.esc(label)}</span><span class="diff-bars d${level}">${[1, 2, 3, 4]
+      .map((i) => `<i class="${i <= level ? 'on' : ''}"></i>`)
+      .join('')}</span>`;
+  }
+
+  /** Online tabs need a Senevon account (and a build with Supabase configured). */
+  private onlineGate(): 'ok' | 'unconfigured' | 'loading' | 'signed-out' {
+    if (!isOnlineConfigured) return 'unconfigured';
+    if (account.state.loading) return 'loading';
+    return account.state.signedIn ? 'ok' : 'signed-out';
+  }
+
+  private togglesHtml(short = false): string {
+    return `
+      <button id="btn-quality" class="toggle ${this.highQuality ? 'on' : ''}"><i class="dot"></i>GFX${short ? '' : ` ${this.highQuality ? 'High' : 'Lite'}`}</button>
+      <button id="btn-mute" class="toggle ${this.muted ? '' : 'on'}"><i class="dot"></i>${short ? 'SND' : `Audio ${this.muted ? 'Off' : 'On'}`}</button>`;
+  }
+
+  private accountHtml(): string {
+    if (!isOnlineConfigured) return '';
+    const s = account.state;
+    if (s.loading) return `<span class="acct muted">Checking account…</span>`;
+    if (!s.signedIn) return `<button id="btn-sign-in" class="acct-btn">Sign in with Senevon</button>`;
+    return `<span class="acct"><i class="acct-dot"></i><span class="acct-name">${this.esc(s.name ?? 'Signed in')}</span><button id="btn-sign-out" class="acct-link">Sign out</button></span>`;
+  }
+
+  private nameAndColorHtml(): string {
+    return `
+      <input id="inp-name" type="text" maxlength="16" value="${this.esc(this.playerName)}" aria-label="Name" />
+      <div class="swatch-row">
+        ${AVATAR_COLORS.map(
+          (c) => `<button class="swatch ${c === this.playerColor ? 'active' : ''}" data-color="${c}" style="background:${c}" aria-label="Color ${c}"></button>`
+        ).join('')}
+      </div>`;
+  }
+
+  /** The big call to action: changes with the tab and sign-in state. */
+  private ctaHtml(extraClass: string, short = false): string {
+    const arrow = '<span class="arrow">→</span>';
+    if (this.playType === 'offline') return `<button id="btn-play-offline" class="btn btn-primary ${extraClass}">${short ? 'Start' : 'Start match'} ${arrow}</button>`;
+    const gate = this.onlineGate();
+    if (gate === 'unconfigured') return `<button class="btn btn-primary ${extraClass}" disabled>Online unavailable</button>`;
+    if (gate === 'loading') return `<button class="btn btn-primary ${extraClass}" disabled>Checking account…</button>`;
+    if (gate === 'signed-out') return `<button id="btn-sign-in-cta" class="btn btn-primary ${extraClass}">${short ? 'Sign in' : 'Sign in with Senevon'} ${arrow}</button>`;
+    if (this.playType === 'online') return `<button id="btn-quick-play" class="btn btn-primary ${extraClass}">Find match ${arrow}</button>`;
+    return `<button id="btn-create-private" class="btn btn-primary ${extraClass}">Create room ${arrow}</button>`;
+  }
+
+  private gatePanelHtml(): string {
+    const gate = this.onlineGate();
+    const num = this.playType === 'online' ? '02' : '03';
+    if (gate === 'unconfigured') {
+      return `
+        <section class="msec msec-gate">
+          <h2 class="msec-label"><b>${num}</b>Online unavailable</h2>
+          <p class="gate-big">Online play isn’t set up on this build.</p>
+          <p class="msec-note">Offline matches against bots still work.</p>
+        </section>`;
+    }
+    return `
+      <section class="msec msec-gate">
+        <h2 class="msec-label"><b>${num}</b>Sign in to play online</h2>
+        <p class="gate-big">Online play uses your Senevon account.</p>
+        <p class="msec-note">It’s the same account as games.senevon.in. No account yet? Create one there and you’ll come straight back here, signed in.</p>
+      </section>`;
+  }
+
+  private offlineConfigHtml(): string {
+    return `
+      <section class="msec msec-mode">
+        <h2 class="msec-label"><b>01</b>Mode</h2>
+        <div class="tile-grid">
+          ${MODE_INFO.map(
+            (m) => `
+            <button class="tile mode-pill ${m.id === this.selectedMode ? 'active' : ''}" data-mode="${m.id}">
+              <span class="tile-title">${m.name}</span>
+              <span class="tile-desc">${m.desc}</span>
+            </button>`
+          ).join('')}
+        </div>
+      </section>
+
+      <section class="msec msec-course">
+        <h2 class="msec-label"><b>02</b>Course</h2>
+        <div class="tile-grid cols-4">
+          ${MAP_SUMMARIES.map(
+            (m) => `
+            <button class="tile map-tile ${m.id === this.selectedMap ? 'active' : ''}" data-map="${m.id}" title="${this.esc(m.description)}">
+              <span class="tile-title">${m.name}</span>
+              <span class="tile-meta">${this.diffBars(m.difficulty)}</span>
+            </button>`
+          ).join('')}
+        </div>
+      </section>
+
+      <section class="msec msec-opp">
+        <h2 class="msec-label"><b>03</b>Opponents</h2>
+        <div class="opponents">
+          <div>
+            <span class="field-label">AI Bots</span>
+            <div class="segmented">
+              ${[1, 2, 3, 4, 5, 6, 7]
+                .map((n) => `<button class="seg mono ${n === this.botCount ? 'active' : ''}" data-bots="${n}">${n}</button>`)
+                .join('')}
+            </div>
+          </div>
+          <div>
+            <span class="field-label">Skill</span>
+            <div class="segmented">
+              ${(['easy', 'normal', 'hard'] as BotDifficulty[])
+                .map((d) => `<button class="seg ${d === this.botDifficulty ? 'active' : ''}" data-diff="${d}">${d[0].toUpperCase() + d.slice(1)}</button>`)
+                .join('')}
+            </div>
+          </div>
+        </div>
+      </section>`;
+  }
+
+  private onlinePanelHtml(): string {
+    if (this.onlineGate() !== 'ok') return this.gatePanelHtml();
+    return `
+      <section class="msec msec-info">
+        <h2 class="msec-label"><b>02</b>How matching works</h2>
+        <ol class="steps">
+          <li><b>Match</b><span>You join players who are searching right now.</span></li>
+          <li><b>30s</b><span>The room waits up to 30 seconds for more players. A full room starts at once.</span></li>
+          <li><b>Bots</b><span>Empty seats go to bots, so you never wait longer than that.</span></li>
+        </ol>
+        <p class="msec-note">Mode and course change every match · up to 8 players</p>
+      </section>`;
+  }
+
+  private roomSummary(): string {
+    const mode = MODE_INFO.find((m) => m.id === this.selectedMode)?.name ?? '';
+    const map = MAP_SUMMARIES.find((m) => m.id === this.selectedMap)?.name ?? '';
+    return `<b>${this.esc(mode)}</b> · ${this.esc(map)} · ${this.botCount} bots`;
+  }
+
+  private joinGroupHtml(): string {
+    return `
+      <div class="join-big">
+        <input id="inp-join-code" type="text" maxlength="4" placeholder="CODE" autocomplete="off" spellcheck="false" value="${this.esc(this.joinCodeInput)}" aria-label="Room code" />
+        <button id="btn-join-room" class="btn">Join <span class="arrow">→</span></button>
+      </div>`;
+  }
+
+  private roomPanelHtml(): string {
+    if (this.onlineGate() !== 'ok') return this.gatePanelHtml();
+    return `
+      <section class="msec msec-join">
+        <h2 class="msec-label"><b>03</b>Join a room</h2>
+        ${this.joinGroupHtml()}
+        <p class="msec-note">Enter the 4-character code from the room’s host.</p>
+      </section>
+      <section class="msec msec-create">
+        <h2 class="msec-label"><b>+</b>Or create one</h2>
+        <p class="room-summary">${this.roomSummary()}</p>
+        <p class="msec-note">Change the mode, course and bots in the lobby, share the code, then start when everyone is in.</p>
+      </section>`;
+  }
+
   private renderMenu(): void {
     if (this.compact) {
       this.renderCompactMenu();
       return;
     }
-    const diffBars = (label: string) => {
-      const level = DIFF_LEVEL[label];
-      if (!level) return `<span>${this.esc(label)}</span><span>??</span>`;
-      return `<span>${this.esc(label)}</span><span class="diff-bars d${level}">${[1, 2, 3, 4]
-        .map((i) => `<i class="${i <= level ? 'on' : ''}"></i>`)
-        .join('')}</span>`;
-    };
+    const pt = PLAY_TYPES.find((p) => p.id === this.playType)!;
+    const config =
+      this.playType === 'offline' ? this.offlineConfigHtml() : this.playType === 'online' ? this.onlinePanelHtml() : this.roomPanelHtml();
 
     this.root.innerHTML = `
       <div class="screen menu-screen interactive">
         <div class="sheet menu-sheet ${this.enterClass()}">
+          <nav class="play-tabs" role="tablist" aria-label="Play type">
+            ${PLAY_TYPES.map(
+              (p) => `
+              <button class="play-tab ${p.id === this.playType ? 'active' : ''}" data-play="${p.id}" role="tab" aria-selected="${p.id === this.playType}">
+                <b>${p.num}</b><span class="pt-name">${p.name}</span><span class="pt-desc">${p.desc}</span>
+              </button>`
+            ).join('')}
+            <div class="play-tabs-end">${this.accountHtml()}</div>
+          </nav>
+
           <aside class="menu-hero">
             <div class="hero-top">
               <div class="eyebrow">3D Multiplayer · Lake Crossing</div>
-              <div class="head-actions">
-                <button id="btn-quality" class="toggle ${this.highQuality ? 'on' : ''}"><i class="dot"></i>GFX ${this.highQuality ? 'High' : 'Lite'}</button>
-                <button id="btn-mute" class="toggle ${this.muted ? '' : 'on'}"><i class="dot"></i>Audio ${this.muted ? 'Off' : 'On'}</button>
-              </div>
+              <div class="head-actions">${this.togglesHtml()}</div>
             </div>
 
             <h1 class="hero-mark">
@@ -376,92 +557,20 @@ export class UIManager {
               <span class="hero-line">Land</span>
               <em>/ Crossing</em>
             </h1>
-            <p class="hero-sub">Leap slab to slab. Touch the water and the lake monsters come for you.</p>
+            <p class="hero-sub">${pt.sub}</p>
 
             <div class="hero-explorer">
               <label class="msec-label" for="inp-name"><b>00</b>Explorer</label>
-              <div class="explorer-row">
-                <input id="inp-name" type="text" maxlength="16" value="${this.esc(this.playerName)}" />
-                <div class="swatch-row">
-                  ${AVATAR_COLORS.map(
-                    (c) => `<button class="swatch ${c === this.playerColor ? 'active' : ''}" data-color="${c}" style="background:${c}" aria-label="Color ${c}"></button>`
-                  ).join('')}
-                </div>
-              </div>
+              <div class="explorer-row">${this.nameAndColorHtml()}</div>
             </div>
 
             <div class="hero-cta">
-              <button id="btn-play-offline" class="btn btn-primary btn-xl">Start match <span class="arrow">→</span></button>
-              ${
-                ONLINE_ENABLED
-                  ? `
-              <div class="divider-label">Online · up to 8</div>
-              <div class="online-row">
-                <button id="btn-quick-play" class="btn btn-amber">Quick play</button>
-                <button id="btn-create-private" class="btn">Private room</button>
-                <div class="join-group">
-                  <input id="inp-join-code" type="text" maxlength="6" placeholder="CODE" value="${this.esc(this.joinCodeInput)}" />
-                  <button id="btn-join-room" class="btn">Join</button>
-                </div>
-              </div>`
-                  : ''
-              }
+              ${this.ctaHtml('btn-xl')}
               ${this.errorMessage ? `<div class="error-toast">${this.esc(this.errorMessage)}</div>` : ''}
             </div>
           </aside>
 
-          <main class="menu-config">
-            <section class="msec msec-mode">
-              <h2 class="msec-label"><b>01</b>Mode</h2>
-              <div class="tile-grid">
-                ${MODE_INFO.map(
-                  (m) => `
-                  <button class="tile mode-pill ${m.id === this.selectedMode ? 'active' : ''}" data-mode="${m.id}">
-                    <span class="tile-title">${m.name}</span>
-                    <span class="tile-desc">${m.desc}</span>
-                  </button>`
-                ).join('')}
-              </div>
-            </section>
-
-            <section class="msec msec-course">
-              <h2 class="msec-label"><b>02</b>Course</h2>
-              <div class="tile-grid cols-4">
-                ${MAP_SUMMARIES.map(
-                  (m) => `
-                  <button class="tile map-tile ${m.id === this.selectedMap ? 'active' : ''}" data-map="${m.id}" title="${this.esc(m.description)}">
-                    <span class="tile-title">${m.name}</span>
-                    <span class="tile-meta">${diffBars(m.difficulty)}</span>
-                  </button>`
-                ).join('')}
-              </div>
-            </section>
-
-            <section class="msec msec-opp">
-              <h2 class="msec-label"><b>03</b>Opponents</h2>
-              <div class="opponents">
-                <div>
-                  <span class="field-label">AI Bots</span>
-                  <div class="segmented">
-                    ${[1, 2, 3, 4, 5, 6, 7]
-                      .map((n) => `<button class="seg mono ${n === this.botCount ? 'active' : ''}" data-bots="${n}">${n}</button>`)
-                      .join('')}
-                  </div>
-                </div>
-                <div>
-                  <span class="field-label">Skill</span>
-                  <div class="segmented">
-                    ${(['easy', 'normal', 'hard'] as BotDifficulty[])
-                      .map(
-                        (d) =>
-                          `<button class="seg ${d === this.botDifficulty ? 'active' : ''}" data-diff="${d}">${d[0].toUpperCase() + d.slice(1)}</button>`
-                      )
-                      .join('')}
-                  </div>
-                </div>
-              </div>
-            </section>
-          </main>
+          <main class="menu-config is-${this.playType}">${config}</main>
         </div>
       </div>
     `;
@@ -470,8 +579,8 @@ export class UIManager {
   }
 
   /**
-   * One-screen phone menu: short labels, no descriptions, two columns, and the
-   * Start button pinned to the bottom so it is always inside the viewport.
+   * One-screen phone menu: tabs in the header, short labels, and the call to action pinned
+   * to the bottom so it is always inside the viewport.
    */
   private renderCompactMenu(): void {
     const short: Record<string, string> = {
@@ -485,41 +594,14 @@ export class UIManager {
       return `<span class="cdots d${level}">${[1, 2, 3, 4].map((i) => `<i class="${i <= level ? 'on' : ''}"></i>`).join('')}</span>`;
     };
     const modeDesc = MODE_INFO.find((m) => m.id === this.selectedMode)?.desc ?? '';
+    const gate = this.onlineGate();
 
-    const online = ONLINE_ENABLED && this.compactOnline;
-    this.root.innerHTML = `
-      <div class="screen compact-screen interactive">
-        <div class="csheet ${this.enterClass()}">
-          <header class="chead">
-            <h1 class="cmark"><img class="logo-mark" src="/logo.png" alt="" />CocoLand <em>/ Crossing</em></h1>
-            <div class="head-actions">
-              <button id="btn-quality" class="toggle ${this.highQuality ? 'on' : ''}"><i class="dot"></i>GFX</button>
-              <button id="btn-mute" class="toggle ${this.muted ? '' : 'on'}"><i class="dot"></i>SND</button>
-            </div>
-          </header>
-
-          ${
-            online
-              ? `
-          <div class="cbody cbody-online">
-            <button id="btn-quick-play" class="btn btn-amber">Quick play</button>
-            <button id="btn-create-private" class="btn">Private room</button>
-            <div class="join-group">
-              <input id="inp-join-code" type="text" maxlength="6" placeholder="CODE" value="${this.esc(this.joinCodeInput)}" />
-              <button id="btn-join-room" class="btn">Join</button>
-            </div>
-          </div>`
-              : `
+    let body: string;
+    if (this.playType === 'offline') {
+      body = `
           <div class="cbody">
             <div class="ccol">
-              <div class="crow">
-                <input id="inp-name" type="text" maxlength="16" value="${this.esc(this.playerName)}" aria-label="Name" />
-              </div>
-              <div class="swatch-row cswatches">
-                ${AVATAR_COLORS.map(
-                  (c) => `<button class="swatch ${c === this.playerColor ? 'active' : ''}" data-color="${c}" style="background:${c}" aria-label="Color ${c}"></button>`
-                ).join('')}
-              </div>
+              <div class="crow">${this.nameAndColorHtml().replace('class="swatch-row"', 'class="swatch-row cswatches"')}</div>
               <div class="segmented cseg">
                 ${MODE_INFO.map((m) => `<button class="seg mode-pill ${m.id === this.selectedMode ? 'active' : ''}" data-mode="${m.id}">${short[m.id]}</button>`).join('')}
               </div>
@@ -540,16 +622,53 @@ export class UIManager {
                 (m) => `<button class="cmap map-tile ${m.id === this.selectedMap ? 'active' : ''}" data-map="${m.id}"><span>${m.name.replace('The ', '')}</span>${dots(m.difficulty)}</button>`
               ).join('')}
             </div>
-          </div>`
-          }
+          </div>`;
+    } else if (gate !== 'ok') {
+      body = `
+          <div class="cbody cbody-one">
+            <div class="cgate">
+              <b>${gate === 'unconfigured' ? 'Online isn’t set up on this build.' : 'Sign in to play online'}</b>
+              <span>${gate === 'unconfigured' ? 'Offline matches still work.' : 'Uses your Senevon account (games.senevon.in). No account? Create one there and you’ll come right back.'}</span>
+            </div>
+          </div>`;
+    } else if (this.playType === 'online') {
+      body = `
+          <div class="cbody">
+            <div class="ccol"><div class="crow">${this.nameAndColorHtml().replace('class="swatch-row"', 'class="swatch-row cswatches"')}</div></div>
+            <ol class="steps csteps">
+              <li><b>Match</b><span>Join players searching now</span></li>
+              <li><b>30s</b><span>Waits for more players</span></li>
+              <li><b>Bots</b><span>Fill the empty seats</span></li>
+            </ol>
+          </div>`;
+    } else {
+      body = `
+          <div class="cbody">
+            <div class="ccol">
+              <div class="crow">${this.nameAndColorHtml().replace('class="swatch-row"', 'class="swatch-row cswatches"')}</div>
+              <div class="chint">New room: ${this.roomSummary()}</div>
+            </div>
+            <div class="ccol">
+              <span class="field-label">Join with a code</span>
+              ${this.joinGroupHtml()}
+            </div>
+          </div>`;
+    }
 
+    this.root.innerHTML = `
+      <div class="screen compact-screen interactive">
+        <div class="csheet ${this.enterClass()}">
+          <header class="chead">
+            <h1 class="cmark"><img class="logo-mark" src="/logo.png" alt="" />CocoLand</h1>
+            <div class="segmented ctabs" role="tablist" aria-label="Play type">
+              ${PLAY_TYPES.map((p) => `<button class="seg ${p.id === this.playType ? 'active' : ''}" data-play="${p.id}" role="tab" aria-selected="${p.id === this.playType}">${p.name}</button>`).join('')}
+            </div>
+            <div class="head-actions">${this.togglesHtml(true)}</div>
+          </header>
+          ${body}
           <footer class="cfoot">
-            ${
-              online
-                ? `<button id="btn-compact-back" class="btn">Back</button>`
-                : `<button id="btn-play-offline" class="btn btn-primary btn-lg">Start <span class="arrow">→</span></button>
-                   ${ONLINE_ENABLED ? `<button id="btn-compact-online" class="btn">Online</button>` : ''}`
-            }
+            ${this.ctaHtml('btn-lg', true)}
+            <div class="cacct">${this.accountHtml()}</div>
           </footer>
           ${this.errorMessage ? `<div class="error-toast cerror">${this.esc(this.errorMessage)}</div>` : ''}
         </div>
@@ -557,20 +676,13 @@ export class UIManager {
     `;
 
     this.bindCommonMenuEvents();
-    this.root.querySelector('#btn-compact-online')?.addEventListener('click', () => {
-      this.compactOnline = true;
-      this.renderMenu();
-    });
-    this.root.querySelector('#btn-compact-back')?.addEventListener('click', () => {
-      this.compactOnline = false;
-      this.renderMenu();
-    });
   }
 
   private bindCommonMenuEvents(): void {
     const nameInput = this.root.querySelector('#inp-name') as HTMLInputElement | null;
     nameInput?.addEventListener('input', () => {
       this.playerName = nameInput.value;
+      this.nameEdited = true;
     });
 
     const bindPick = (selector: string, apply: (el: HTMLElement) => void) => {
@@ -581,6 +693,10 @@ export class UIManager {
         });
       });
     };
+    bindPick('[data-play]', (el) => {
+      this.playType = el.dataset.play as PlayType;
+      this.errorMessage = '';
+    });
     bindPick('.swatch', (el) => (this.playerColor = el.dataset.color || AVATAR_COLORS[0]));
     bindPick('.mode-pill', (el) => (this.selectedMode = el.dataset.mode as GameMode));
     bindPick('.map-tile', (el) => (this.selectedMap = el.dataset.map as MapId));
@@ -589,7 +705,11 @@ export class UIManager {
 
     const joinInp = this.root.querySelector('#inp-join-code') as HTMLInputElement | null;
     joinInp?.addEventListener('input', () => {
-      this.joinCodeInput = joinInp.value.toUpperCase();
+      joinInp.value = joinInp.value.toUpperCase().replace(/[^A-Z0-9]/g, '');
+      this.joinCodeInput = joinInp.value;
+    });
+    joinInp?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') (this.root.querySelector('#btn-join-room') as HTMLButtonElement | null)?.click();
     });
 
     this.root.querySelector('#btn-mute')?.addEventListener('click', () => {
@@ -603,9 +723,16 @@ export class UIManager {
       this.renderMenu();
     });
 
+    for (const id of ['#btn-sign-in', '#btn-sign-in-cta']) {
+      this.root.querySelector(id)?.addEventListener('click', () => account.signIn());
+    }
+    this.root.querySelector('#btn-sign-out')?.addEventListener('click', () => void account.signOut());
+
+    const name = () => this.playerName.trim() || 'Explorer';
+
     this.root.querySelector('#btn-play-offline')?.addEventListener('click', () => {
       this.handlers.onStartOffline({
-        playerName: this.playerName.trim() || 'Explorer',
+        playerName: name(),
         playerColor: this.playerColor,
         mode: this.selectedMode,
         mapId: this.selectedMap,
@@ -615,15 +742,15 @@ export class UIManager {
     });
 
     this.root.querySelector('#btn-quick-play')?.addEventListener('click', () => {
-      this.handlers.onQuickPlay(this.playerName.trim() || 'Explorer', this.playerColor);
+      this.errorMessage = '';
+      this.handlers.onQuickPlay(name(), this.playerColor);
     });
 
     this.root.querySelector('#btn-create-private')?.addEventListener('click', () => {
-      this.roomPublic = false;
+      this.errorMessage = '';
       this.handlers.onCreateRoom({
-        name: this.playerName.trim() || 'Explorer',
+        name: name(),
         color: this.playerColor,
-        isPublic: false,
         mode: this.selectedMode,
         mapId: this.selectedMap,
         botCount: this.botCount,
@@ -632,16 +759,104 @@ export class UIManager {
     });
 
     this.root.querySelector('#btn-join-room')?.addEventListener('click', () => {
-      if (!this.joinCodeInput.trim()) {
-        this.setError('Please enter a room code.');
+      if (this.joinCodeInput.trim().length !== 4) {
+        this.setError('Room codes are 4 characters.');
         return;
       }
-      this.handlers.onJoinRoom(
-        this.joinCodeInput.trim().toUpperCase(),
-        this.playerName.trim() || 'Explorer',
-        this.playerColor
-      );
+      this.errorMessage = '';
+      this.handlers.onJoinRoom(this.joinCodeInput.trim().toUpperCase(), name(), this.playerColor);
     });
+  }
+
+  // ================================================================== queue (online multiplayer)
+
+  public showQueue(queue: QueueState): void {
+    const first = this.screen !== 'queue';
+    this.screen = 'queue';
+    this.queue = queue;
+    this.errorMessage = '';
+    this.renderQueue();
+    if (first) {
+      this.stopQueueTimer();
+      this.queueTimer = window.setInterval(() => this.tickQueue(), 250);
+    }
+  }
+
+  private stopQueueTimer(): void {
+    window.clearInterval(this.queueTimer);
+    this.queueTimer = 0;
+  }
+
+  private queueClock(): string {
+    const q = this.queue;
+    if (!q || q.phase === 'searching' || !q.closesAt) return '';
+    const s = Math.max(0, Math.ceil((q.closesAt - Date.now()) / 1000));
+    return `0:${String(s).padStart(2, '0')}`;
+  }
+
+  private tickQueue(): void {
+    const el = this.root.querySelector('#queue-time');
+    const text = this.queueClock();
+    if (el && text && el.textContent !== text) el.textContent = text;
+  }
+
+  private renderQueue(): void {
+    const q = this.queue!;
+    const gathering = q.phase === 'gathering';
+    const mode = MODE_INFO.find((m) => m.id === q.mode)?.name;
+    const map = MAP_SUMMARIES.find((m) => m.id === q.mapId)?.name;
+    const seats = 8;
+    const rows = q.players
+      .map(
+        (p) => `
+        <li class="${p.id === this.localPlayerId ? 'me' : ''}">
+          <span class="swatch-bar" style="background:${p.color}"></span>${this.esc(p.name)}${p.isHost ? '<span class="tag">Host</span>' : ''}
+        </li>`
+      )
+      .join('');
+
+    this.root.innerHTML = `
+      <div class="screen interactive">
+        <div class="sheet queue-sheet ${this.enterClass()}">
+          <header class="queue-head">
+            <div class="eyebrow">02 · Online multiplayer · Public match</div>
+            <button id="btn-queue-cancel" class="btn">Cancel</button>
+          </header>
+
+          <div class="queue-main">
+            <div class="queue-clock">
+              <span class="queue-k">${gathering ? 'Match starts in' : 'Looking for players'}</span>
+              ${
+                gathering
+                  ? `<b id="queue-time" class="queue-time">${this.queueClock()}</b>`
+                  : `<b class="queue-time searching">Search<span class="queue-dots"><i></i><i></i><i></i></span></b>`
+              }
+              <p class="queue-note">${gathering ? 'Bots take the empty seats when the timer ends. A full room starts right away.' : 'Joining a room with other players, or opening one for them.'}</p>
+            </div>
+
+            <div class="queue-side">
+              ${
+                gathering
+                  ? `<div class="queue-picks">
+                <div><span class="field-label">Mode</span><b>${this.esc(mode ?? '—')}</b></div>
+                <div><span class="field-label">Course</span><b>${this.esc(map ?? '—')}</b></div>
+              </div>`
+                  : ''
+              }
+              <div class="queue-roster">
+                <span class="field-label">Players · ${q.players.length}/${seats}</span>
+                <ol>${rows}${'<li class="empty">Open seat</li>'.repeat(Math.max(0, Math.min(3, seats - q.players.length)))}</ol>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+    this.root.querySelector('#btn-queue-cancel')?.addEventListener('click', () => this.handlers.onCancelQueue());
+  }
+
+  public setLocalPlayerId(id: string | null): void {
+    this.localPlayerId = id;
   }
 
   private renderLobby(): void {
@@ -654,7 +869,7 @@ export class UIManager {
         <div class="sheet sheet-narrow ${this.enterClass()}">
           <header class="sheet-head">
             <div>
-              <div class="eyebrow">${this.lobby.isPublic ? 'Public room' : 'Private room'} · ${this.lobby.players.length}/8</div>
+              <div class="eyebrow">Private room · ${this.lobby.players.length}/8 · share the code</div>
               <h1 class="wordmark">Lobby</h1>
             </div>
             <button id="btn-leave-lobby" class="btn btn-sm btn-danger">Leave</button>
@@ -706,10 +921,11 @@ export class UIManager {
                   </select>
                 </div>
                 <div>
-                  <label class="field-label" for="lob-vis">Visibility</label>
-                  <select id="lob-vis" ${dis}>
-                    <option value="private" ${!this.lobby.isPublic ? 'selected' : ''}>Private</option>
-                    <option value="public" ${this.lobby.isPublic ? 'selected' : ''}>Public</option>
+                  <label class="field-label" for="lob-diff">Bot skill</label>
+                  <select id="lob-diff" ${dis}>
+                    ${(['easy', 'normal', 'hard'] as BotDifficulty[])
+                      .map((d) => `<option value="${d}" ${d === this.lobby!.botDifficulty ? 'selected' : ''}>${d[0].toUpperCase() + d.slice(1)}</option>`)
+                      .join('')}
                   </select>
                 </div>
               </div>
@@ -743,16 +959,10 @@ export class UIManager {
         const mode = (this.root.querySelector('#lob-mode') as HTMLSelectElement).value as GameMode;
         const mapId = (this.root.querySelector('#lob-map') as HTMLSelectElement).value as MapId;
         const botCount = Number((this.root.querySelector('#lob-bots') as HTMLSelectElement).value);
-        const isPublic = (this.root.querySelector('#lob-vis') as HTMLSelectElement).value === 'public';
-        this.handlers.onUpdateLobby({
-          mode,
-          mapId,
-          botCount,
-          botDifficulty: this.lobby!.botDifficulty,
-          isPublic,
-        });
+        const botDifficulty = (this.root.querySelector('#lob-diff') as HTMLSelectElement).value as BotDifficulty;
+        this.handlers.onUpdateLobby({ mode, mapId, botCount, botDifficulty });
       };
-      ['#lob-mode', '#lob-map', '#lob-bots', '#lob-vis'].forEach((sel) => {
+      ['#lob-mode', '#lob-map', '#lob-bots', '#lob-diff'].forEach((sel) => {
         this.root.querySelector(sel)?.addEventListener('change', pushUpdate);
       });
       this.root.querySelector('#btn-start-online')?.addEventListener('click', () => {

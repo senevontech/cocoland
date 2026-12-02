@@ -18,5 +18,5 @@
     },
     "types": ["node", "vite/client"]
   },
-  "include": ["client/**/*.ts", "server/**/*.ts", "shared/**/*.ts", "tests/**/*.ts"]
+  "include": ["client/**/*.ts", "shared/**/*.ts", "tests/**/*.ts"]
 }
