@@ -143,8 +143,12 @@ const FRESH_LOOK: Record<string, { roughness: number; env?: number; glow?: numbe
   Claws: { roughness: 0.4 },
   Teeth: { roughness: 0.3, env: 0.4 },
   Cloth: { roughness: 0.9, env: 0.15 },
-  // Glowing eye
+  // Glowing eye (old single-eye head)
   Eyes: { roughness: 0.2, glow: 3 },
+  // Many-eyed head: melted green flesh (baked colour + normal atlas), wet eyeballs and tongue
+  HeadSkin: { roughness: 0.48, env: 0.4 },
+  EyeBall: { roughness: 0.12, env: 0.6 },
+  Tongue: { roughness: 0.3, env: 0.55 },
 };
 
 export const TallManAssets = new TallManAssetsImpl();

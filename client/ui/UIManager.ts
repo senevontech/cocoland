@@ -1,7 +1,13 @@
 import { MAP_SUMMARIES } from '@shared/maps';
 import {
+  bossZAt,
+  gateOpen,
   getSerpent,
   gustAt,
+  relicCount,
+  relicsNeeded,
+  relicsRequired,
+  tideAt,
   HARPOON_COOLDOWN,
   PLAYER_MAX_HEALTH,
   SERPENT_PROVOKE_RANGE,
@@ -144,6 +150,10 @@ export class UIManager {
     deepOne?: HTMLElement;
     harpoonStatus?: HTMLElement;
     harpoonMeter?: HTMLElement;
+    relics?: HTMLElement;
+    relicsValue?: HTMLElement;
+    relicGems?: HTMLElement;
+    relicGate?: HTMLElement;
   } = {};
   private lastHealth = 100;
   /** Zones currently showing dark text over a bright scene */
@@ -314,6 +324,8 @@ export class UIManager {
                   <th>Status</th>
                   <th class="num">Progress</th>
                   <th class="num">Time</th>
+                  <th class="num">Relics</th>
+                  <th class="num">Bounty</th>
                   <th class="num">Catches</th>
                 </tr>
               </thead>
@@ -329,6 +341,8 @@ export class UIManager {
                     <td>${this.statusTag(r.status)}</td>
                     <td class="num">${r.progressPct}%</td>
                     <td class="num">${r.finishTime !== null ? r.finishTime.toFixed(2) + 's' : r.survivalTime.toFixed(1) + 's'}</td>
+                    <td class="num">${r.relics}</td>
+                    <td class="num">${r.bounty}</td>
                     <td class="num">${r.deaths}</td>
                   </tr>
                 `
@@ -992,6 +1006,11 @@ export class UIManager {
               <div class="health-bar" id="hud-health-bar"><div></div></div>
               <div class="deep-one" id="hud-deep-one"></div>
             </div>
+            <div class="hud-panel hud-relics" id="hud-relics" hidden>
+              <div class="row"><span>Relics</span><b id="hud-relics-v">0/3</b></div>
+              <div class="relic-gems" id="hud-relic-gems"></div>
+              <div class="relic-gate" id="hud-relic-gate">Gate sealed</div>
+            </div>
           </div>
           <div class="hud-panel hud-clock" data-hz="tc">
             <div class="hud-clock-row">
@@ -1081,8 +1100,13 @@ export class UIManager {
       deepOne: q('#hud-deep-one'),
       harpoonStatus: q('#hud-harpoon'),
       harpoonMeter: q('#hud-harpoon-meter'),
+      relics: q('#hud-relics'),
+      relicsValue: q('#hud-relics-v'),
+      relicGems: q('#hud-relic-gems'),
+      relicGate: q('#hud-relic-gate'),
     };
     this.lastHealth = PLAYER_MAX_HEALTH;
+    this.lastRelicKey = '';
     this.markers.clear();
     this.lastBannerHtml = '';
     this.lastAliveHtml = '';
@@ -1102,6 +1126,31 @@ export class UIManager {
     this.hudEls.bannerArea?.addEventListener('click', (e) => {
       if ((e.target as Element | null)?.closest?.('#hud-leave')) this.handlers.onExitMatch();
     });
+  }
+
+  /** Relic gems + gate state for the local player */
+  private lastRelicKey = '';
+  private updateRelicHud(state: SimulationState, local: PlayerState | undefined): void {
+    const els = this.hudEls;
+    const need = relicsRequired(state);
+    const total = state.map.relics?.length ?? 0;
+    if (!els.relics) return;
+    els.relics.hidden = need === 0 || !local;
+    if (need === 0 || !local) return;
+    const have = relicCount(local);
+    const open = gateOpen(state, local);
+    const key = `${local.relicMask}|${open}|${relicsNeeded(state, local)}`;
+    if (key === this.lastRelicKey) return;
+    this.lastRelicKey = key;
+    if (els.relicsValue) els.relicsValue.textContent = `${Math.min(have, need)}/${need}${have > need ? ` +${have - need}` : ''}`;
+    if (els.relicGems) {
+      els.relicGems.innerHTML = Array.from({ length: total }, (_, i) => `<i class="${local.relicMask & (1 << i) ? 'on' : ''}"></i>`).join('');
+    }
+    if (els.relicGate) {
+      els.relicGate.textContent = open ? 'Gate open · reach the shore' : `Gate sealed · ${relicsNeeded(state, local)} more`;
+      els.relicGate.classList.toggle('open', open);
+    }
+    els.relics.classList.toggle('open', open);
   }
 
   private updateHealthHud(state: SimulationState, local: PlayerState | undefined): void {
@@ -1187,7 +1236,8 @@ export class UIManager {
     if (els.alive) {
       const alive = state.players.filter((p) => p.status === 'alive' || p.status === 'catching').length;
       const finished = state.players.filter((p) => p.status === 'finished').length;
-      const html = `<span class="s"><b>${alive}<small>/${state.players.length}</small></b>Alive</span><span class="s"><b>${finished}</b>Done</span>`;
+      const bounty = local?.bounty ?? 0;
+      const html = `<span class="s"><b>${alive}<small>/${state.players.length}</small></b>Alive</span><span class="s"><b>${finished}</b>Done</span><span class="s bounty"><b>★ ${bounty}</b>Bounty</span>`;
       if (html !== this.lastAliveHtml) {
         els.alive.innerHTML = html;
         this.lastAliveHtml = html;
@@ -1248,6 +1298,7 @@ export class UIManager {
     }
 
     this.updateHealthHud(state, local);
+    this.updateRelicHud(state, local);
 
     if (els.lockPrompt) {
       els.lockPrompt.style.display = pointerLocked ? 'none' : 'inline-flex';
@@ -1298,6 +1349,35 @@ export class UIManager {
             text = 'Vent erupting — get off';
             danger = Math.max(danger, 0.5);
           }
+        }
+        // Tidal wave closing in on you: jump it
+        if (!text && state.map.tide) {
+          const tide = tideAt(state.map, state.elapsed);
+          if (tide.phase === 'warn') {
+            text = `${tide.dir > 0 ? '→' : '←'} Tidal wave coming — get ready to jump`;
+            kind = 'wind';
+          } else if (tide.phase === 'sweep' && local.tideHit !== tide.index) {
+            const ahead = (local.x - tide.front) * tide.dir;
+            if (ahead > 0 && ahead < 40) {
+              text = ahead < 12 ? 'Jump!' : `${tide.dir > 0 ? '→' : '←'} Wave · ${Math.round(ahead)} m`;
+              kind = 'wind';
+              locked = ahead < 12;
+            }
+          }
+        }
+        // The leviathan right behind you
+        if (!text) {
+          const bz = bossZAt(state);
+          if (bz !== null && local.z - bz < 30) {
+            text = `Leviathan · ${Math.max(0, Math.round(local.z - bz))} m behind — run`;
+            kind = 'deep';
+          }
+        }
+        // On the finish shore without the relics
+        if (!text && local.standingSlabId === 'finish_shore' && !gateOpen(state, local)) {
+          const more = relicsNeeded(state, local);
+          text = `Gate sealed · find ${more} more relic${more === 1 ? '' : 's'}`;
+          kind = 'wind';
         }
         // Storm gust telegraph
         if (!text && state.map.gust) {
@@ -1369,7 +1449,7 @@ export class UIManager {
             <div class="sheet-title"><span>Live standings</span><span class="mono" style="color:var(--text-3)">${modeLabel}</span></div>
             <div class="table-wrap">
               <table class="score-table">
-                <thead><tr><th>#</th><th>Explorer</th><th>Status</th><th class="num">Progress</th><th class="num">Catches</th></tr></thead>
+                <thead><tr><th>#</th><th>Explorer</th><th>Status</th><th class="num">Progress</th><th class="num">Relics</th><th class="num">Bounty</th><th class="num">Catches</th></tr></thead>
                 <tbody>
                   ${rows
                     .map(
@@ -1379,6 +1459,8 @@ export class UIManager {
                       <td><span class="swatch-bar" style="background:${p.color}"></span>${this.esc(p.name)}</td>
                       <td>${this.statusTag(p.status)}</td>
                       <td class="num">${Math.round(Math.max(0, Math.min(100, (p.maxProgressZ / state.map.courseLength) * 100)))}%</td>
+                      <td class="num">${relicCount(p)}</td>
+                      <td class="num">${p.bounty}</td>
                       <td class="num">${p.deaths}</td>
                     </tr>`
                     )

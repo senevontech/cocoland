@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import type { PlayerState } from '@shared/types';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import { TextureFactory } from './TextureFactory';
-import { PlayerAssets, TOPPER_NAMES, type PlayerTemplate } from './PlayerAssets';
+import { PlayerAssets, type PlayerTemplate } from './PlayerAssets';
 
 /*
  * Player avatar: a soft, hand-sculpted plasticine character. One smooth gumdrop body
@@ -214,25 +214,16 @@ function clayMaterial(color: THREE.ColorRepresentation, vertexColors = false): T
   });
 }
 
-/** Deterministic per-player look, so the same player looks the same on every client. */
+/** Deterministic per-player proportions, so the same player looks the same on every client. */
 interface AvatarLook {
-  body: number;
-  arms: number;
-  /** -1 = bare head */
-  topper: number;
-  topperYaw: number;
   /** Overall build: width (x/z) and height */
   width: number;
   height: number;
   eyeSize: number;
   pupilSize: number;
-  browTilt: number;
-  mouthWidth: number;
   limbThickness: number;
-  accentHue: number;
-  accent2Hue: number;
-  swapAccents: boolean;
-  cheek: string;
+  /** How lively the googly pupils are */
+  wobble: number;
 }
 
 function makeLook(seed: string): AvatarLook {
@@ -247,24 +238,25 @@ function makeLook(seed: string): AvatarLook {
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
   const range = (a: number, b: number) => a + (b - a) * rnd();
-  const pick = (n: number) => Math.floor(rnd() * n);
   return {
-    body: pick(4),
-    arms: pick(2),
-    topper: pick(6) - 1,
-    topperYaw: range(-0.6, 0.6),
-    width: range(0.92, 1.1),
-    height: range(0.93, 1.07),
-    eyeSize: range(0.9, 1.1),
-    pupilSize: range(0.85, 1.15),
-    browTilt: range(-0.2, 0.16),
-    mouthWidth: range(0.8, 1.2),
-    limbThickness: range(0.88, 1.14),
-    accentHue: 0.25 + range(-0.08, 0.08),
-    accent2Hue: 0.7 + range(-0.08, 0.08),
-    swapAccents: rnd() < 0.35,
-    cheek: ['#ee8f9c', '#f2a07b', '#e57fb0', '#f4b0a0'][pick(4)],
+    width: range(0.93, 1.08),
+    height: range(0.94, 1.06),
+    eyeSize: range(0.92, 1.12),
+    pupilSize: range(0.88, 1.1),
+    limbThickness: range(0.9, 1.12),
+    wobble: range(0.8, 1.25),
   };
+}
+
+/** Googly pupil: a little puck rolling inside the eye, pushed around by gravity and the body's motion */
+interface Googly {
+  base: THREE.Vector3;
+  /** Travel radius inside the eye (model units) */
+  range: number;
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
 }
 
 export class AvatarMesh {
@@ -285,6 +277,11 @@ export class AvatarMesh {
   private readonly browBase: { y: number; rz: number }[] = [];
   private mouth: THREE.Object3D;
   private curl: THREE.Object3D | null = null;
+  /** Set once the clay puppet is in: googly eyes, no brows / mouth / blinking */
+  private googly: Googly[] = [];
+  private lastVx = 0;
+  private lastVz = 0;
+  private lastVyG = 0;
   private readonly colorHex: string;
   private readonly unsubscribeModel: () => void;
   private readonly leftArm = new THREE.Group();
@@ -407,31 +404,19 @@ export class AvatarMesh {
    */
   private applyClayModel(t: PlayerTemplate): void {
     const look = this.look;
-    const base = new THREE.Color(this.colorHex);
-    const hsl = { h: 0, s: 0, l: 0 };
-    base.getHSL(hsl);
-    // Accents follow the player colour around the colour wheel (orange -> green / purple),
-    // each player nudged a little so two players of one colour still differ
-    let accent = new THREE.Color().setHSL((hsl.h + look.accentHue) % 1, Math.min(1, hsl.s * 0.7 + 0.1), THREE.MathUtils.clamp(hsl.l, 0.38, 0.55));
-    let accent2 = new THREE.Color().setHSL((hsl.h + look.accent2Hue) % 1, Math.min(1, hsl.s * 0.5 + 0.2), THREE.MathUtils.clamp(hsl.l * 0.7, 0.22, 0.4));
-    if (look.swapAccents) [accent, accent2] = [accent2, accent];
-    // Every mesh in the puppet carries baked ambient occlusion + mottling in its vertex colours
+    // One colour of clay (the player's); every mesh carries baked AO + mottling in its vertex colours
     const lite = avatarLite;
     const mats: Record<string, THREE.Material> = {
-      ClayMain: clayMaterial(base, true),
-      ClayAccent: clayMaterial(accent, true),
-      ClayAccent2: clayMaterial(accent2, true),
-      ClayCheek: clayMaterial(look.cheek, true),
+      ClayMain: clayMaterial(this.colorHex, true),
       EyeWhite: lite
-        ? new THREE.MeshStandardMaterial({ color: '#fbfaf5', roughness: 0.15, vertexColors: true })
-        : new THREE.MeshPhysicalMaterial({ color: '#fbfaf5', roughness: 0.18, clearcoat: 1, clearcoatRoughness: 0.08, vertexColors: true }),
+        ? new THREE.MeshStandardMaterial({ color: '#ffffff', roughness: 0.12, vertexColors: true })
+        : new THREE.MeshPhysicalMaterial({ color: '#ffffff', roughness: 0.15, clearcoat: 1, clearcoatRoughness: 0.05, vertexColors: true }),
       Pupil: lite
-        ? new THREE.MeshStandardMaterial({ color: '#141011', roughness: 0.2, vertexColors: true })
-        : new THREE.MeshPhysicalMaterial({ color: '#141011', roughness: 0.25, clearcoat: 1, clearcoatRoughness: 0.05, vertexColors: true }),
-      Glint: new THREE.MeshBasicMaterial({ color: '#ffffff' }),
+        ? new THREE.MeshStandardMaterial({ color: '#0b0b0b', roughness: 0.15 })
+        : new THREE.MeshPhysicalMaterial({ color: '#0b0b0b', roughness: 0.2, clearcoat: 1, clearcoatRoughness: 0.05 }),
     };
-    const make = (src: THREE.Object3D): THREE.Object3D => {
-      const o = src.clone(); // geometry is shared between all players
+    const part = (name: keyof PlayerTemplate['parts']): THREE.Object3D => {
+      const o = t.parts[name].clone(); // geometry is shared between all players
       o.position.set(0, 0, 0);
       o.rotation.set(0, 0, 0);
       o.scale.set(1, 1, 1);
@@ -440,51 +425,41 @@ export class AvatarMesh {
         if (!mesh.isMesh) return;
         const srcMat = mesh.material as THREE.Material;
         mesh.material = mats[srcMat.name] ?? mats.ClayMain;
-        mesh.castShadow = srcMat.name.startsWith('Clay');
+        mesh.castShadow = srcMat.name === 'ClayMain';
         mesh.receiveShadow = true;
       });
       return o;
     };
-    const part = (name: keyof PlayerTemplate['parts']) => make(t.parts[name]);
     const pivot = (name: keyof PlayerTemplate['parts']) => t.parts[name].position;
 
     // Build: wider / taller, about the feet
     this.shape.scale.set(look.width, look.height, look.width);
 
-    // Body variant + head topper
     this.squash.remove(this.torsoMesh);
     if (this.curl) this.squash.remove(this.curl);
     this.curl = null;
-    this.torsoMesh = make(t.bodies[look.body % t.bodies.length]);
+    this.torsoMesh = part('Body');
     this.squash.add(this.torsoMesh);
-    if (look.topper >= 0 && look.topper < t.toppers.length) {
-      const src = t.toppers[look.topper];
-      const top = make(src);
-      top.position.copy(src.position);
-      if (TOPPER_NAMES[look.topper] !== 'Top_horns') top.rotation.y = look.topperYaw;
-      this.squash.add(top);
-      this.curl = top;
-    }
-    this.nameplate.position.y = 2.08 * look.height + (this.curl ? 0.16 : 0);
+    this.nameplate.position.y = 2.0 * look.height;
 
-    // Limbs: same groups, re-pivoted to the puppet's shoulders and hips; thickness varies
-    const arms = t.arms[look.arms % t.arms.length];
+    // Limbs: same groups, re-pivoted to the puppet's shoulders and hips. The arms are modelled
+    // hands-on-hips; the inner tilt cancels the animation's resting arm spread so they stay there.
     const th = look.limbThickness;
-    for (const [grp, src] of [
-      [this.leftArm, arms.L],
-      [this.rightArm, arms.R],
-      [this.leftLeg, t.parts.LegL],
-      [this.rightLeg, t.parts.LegR],
+    for (const [grp, name, rest] of [
+      [this.leftArm, 'ArmL', 0.32],
+      [this.rightArm, 'ArmR', -0.32],
+      [this.leftLeg, 'LegL', 0],
+      [this.rightLeg, 'LegR', 0],
     ] as const) {
       grp.clear();
-      grp.position.copy(src.position);
-      const limb = make(src);
+      grp.position.copy(pivot(name));
+      const limb = part(name);
+      limb.rotation.z = rest;
       limb.scale.set(th, 1, th);
       grp.add(limb);
     }
 
-    // Face: eyes (pupils ride inside them so blinks squash both), brows, mouth.
-    // Sizes live on the inner meshes: the groups' own transforms are driven by expressions.
+    // Face: just the googly eyes. Pupils ride inside the eye groups and roll around.
     this.face.clear();
     this.face.position.set(0, 0, 0);
     this.face.rotation.set(0, 0, 0);
@@ -492,15 +467,16 @@ export class AvatarMesh {
     this.pupils.length = 0;
     this.brows.length = 0;
     this.browBase.length = 0;
+    this.googly = [];
     for (const side of ['L', 'R'] as const) {
-      const sgn = side === 'L' ? -1 : 1;
       const eye = new THREE.Group();
       eye.position.copy(pivot(`Eye${side}`));
       const white = part(`Eye${side}`);
       white.scale.setScalar(look.eyeSize);
       eye.add(white);
       const pupil = new THREE.Group();
-      pupil.position.copy(pivot(`Pupil${side}`)).sub(eye.position).multiplyScalar(look.eyeSize);
+      const base = pivot(`Pupil${side}`).clone().sub(eye.position).multiplyScalar(look.eyeSize);
+      pupil.position.copy(base);
       const pupilMesh = part(`Pupil${side}`);
       pupilMesh.scale.setScalar(look.eyeSize * look.pupilSize);
       pupil.add(pupilMesh);
@@ -508,27 +484,53 @@ export class AvatarMesh {
       this.face.add(eye);
       this.eyes.push(eye);
       this.pupils.push(pupil);
-
-      const brow = new THREE.Group();
-      brow.position.copy(pivot(`Brow${side}`));
-      brow.position.y += (look.eyeSize - 1) * 0.08;
-      brow.add(part(`Brow${side}`));
-      this.face.add(brow);
-      this.brows.push(brow);
-      this.browBase.push({ y: brow.position.y, rz: -sgn * look.browTilt });
+      // eye radius 0.078, pupil 0.046 in the model
+      const range = Math.max(0.006, (0.078 - 0.046 * look.pupilSize) * look.eyeSize - 0.006);
+      this.googly.push({ base, range, x: 0, y: -1, vx: 0, vy: 0 });
     }
-    const mouth = new THREE.Group();
-    mouth.position.copy(pivot('Mouth'));
-    const mouthMesh = part('Mouth');
-    mouthMesh.scale.set(look.mouthWidth, 1, 1);
-    mouth.add(mouthMesh);
-    this.face.add(mouth);
-    this.mouth = mouth;
+    this.mouth = new THREE.Group(); // no mouth on this puppet (expressions write to a dummy)
 
     // Arrived while already in first person: keep the body hidden
-    if (this.isFirstPersonLocal) {
-      this.torsoMesh.visible = false;
-      if (this.curl) this.curl.visible = false;
+    if (this.isFirstPersonLocal) this.torsoMesh.visible = false;
+  }
+
+  /**
+   * Googly eyes: each pupil is a puck in a dish. Gravity pulls it to the bottom; the body's
+   * acceleration (inertia) and turning slosh it around; in free fall it floats.
+   */
+  private updateGoogly(state: PlayerState, dt: number): void {
+    if (dt <= 0) return;
+    const clampA = (v: number) => THREE.MathUtils.clamp(v, -45, 45);
+    const ax = clampA((state.vx - this.lastVx) / dt);
+    const az = clampA((state.vz - this.lastVz) / dt);
+    const ay = clampA((state.vy - this.lastVyG) / dt);
+    this.lastVx = state.vx;
+    this.lastVz = state.vz;
+    this.lastVyG = state.vy;
+    // Acceleration along the puppet's right (local +X) axis
+    const right = ax * Math.cos(state.yaw) - az * Math.sin(state.yaw);
+    const w = this.look.wobble;
+    for (let i = 0; i < this.googly.length; i++) {
+      const g = this.googly[i];
+      // forces in "eye radii per second^2": inertia opposes the body's acceleration
+      const fx = (-right * 0.09 + Math.sin(this.time * 3 + i) * 0.05) * w;
+      const fy = (-(9.8 + (state.grounded ? 0 : ay)) * 0.09 - (state.grounded ? ay * 0.05 : 0)) * w;
+      g.vx += (fx * 9 - g.vx * 3.2) * dt;
+      g.vy += (fy * 9 - g.vy * 3.2) * dt;
+      g.x += g.vx * dt;
+      g.y += g.vy * dt;
+      const r = Math.hypot(g.x, g.y);
+      if (r > 1) {
+        // hit the rim: stay inside, lose the outward speed, keep sliding along it
+        g.x /= r;
+        g.y /= r;
+        const out = g.vx * g.x + g.vy * g.y;
+        if (out > 0) {
+          g.vx -= out * g.x * 1.35;
+          g.vy -= out * g.y * 1.35;
+        }
+      }
+      this.pupils[i].position.set(g.base.x + g.x * g.range, g.base.y + g.y * g.range, g.base.z);
     }
   }
 
@@ -692,16 +694,20 @@ export class AvatarMesh {
     }
     this.blink = Math.max(0, this.blink - dt * 7);
     const scared = state.status === 'catching' || state.health < 40;
-    const eyeOpen = 1 - Math.sin(this.blink * Math.PI) * 0.92;
+    const googly = this.googly.length > 0;
+    // Plastic googly eyes don't blink
+    const eyeOpen = googly ? 1 : 1 - Math.sin(this.blink * Math.PI) * 0.92;
     for (let i = 0; i < 2; i++) {
       this.eyes[i].scale.set(scared ? 1.12 : 1, (scared ? 1.18 : 1) * eyeOpen, 1);
       this.pupils[i].scale.setScalar(scared ? 0.7 : 1);
       // Brows: worried when hurt, determined while running
+      if (!this.brows[i]) continue;
       const side = i === 0 ? -1 : 1;
       const worried = scared ? 0.35 : speed > 3 ? -0.18 : 0;
       this.brows[i].rotation.z = this.browBase[i].rz + side * worried;
       this.brows[i].position.y = this.browBase[i].y + (scared ? 0.025 : 0);
     }
+    if (googly) this.updateGoogly(state, dt);
     this.mouth.scale.set(scared ? 0.7 : 1, scared ? -1.4 : 1, 1); // frown flips the smile
 
     if (isLocal && this.isFirstPersonLocal) {

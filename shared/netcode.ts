@@ -32,7 +32,7 @@ const PLAYER_KEYS = [
   'coyoteTimer', 'jumpBufferTimer', 'shoveCooldown', 'shoveAnimTimer', 'stunTimer', 'catchTimer',
   'respawnTimer', 'checkpointIndex', 'checkpointX', 'checkpointY', 'checkpointZ', 'finishTime',
   'maxProgressZ', 'survivalTime', 'deaths', 'shovesLanded', 'health', 'sinceHurt', 'hurtGrace',
-  'harpoonCooldown', 'swimming', 'lastProcessedInputSeq',
+  'harpoonCooldown', 'swimming', 'lastProcessedInputSeq', 'relicMask', 'bounty', 'huntBuff', 'tideHit',
 ] as const satisfies readonly (keyof PlayerState)[];
 
 /** What a guest reports about its own runner */
@@ -88,6 +88,8 @@ export interface PackedSnapshot {
   w: number;
   wt: number;
   ss: boolean;
+  /** When the leviathan rose (null: asleep) */
+  bs: number | null;
   p: Packed[]; // players, in `start` order
   m: Packed[]; // monsters, in `start` order
   s: Array<[number, ...Packed]>; // [slab index, ...fields] for slabs that moved
@@ -105,6 +107,7 @@ export function packSnapshot(sim: SimulationState, slabIdx: number[], events: Si
     w: sim.wave,
     wt: r3(sim.waveTimer),
     ss: sim.startShoreSubmerged,
+    bs: sim.bossSince,
     p: sim.players.map((p) => pack(p, PLAYER_KEYS)),
     m: sim.monsters.map((m) => pack(m, MONSTER_KEYS)),
     s: slabIdx.map((i) => [i, ...pack(sim.slabs[i], SLAB_KEYS)] as [number, ...Packed]),
@@ -157,12 +160,12 @@ export function dynamicSlabIndices(sim: SimulationState, tail: number[]): number
   for (let i = 0; i < sim.slabs.length; i++) {
     const rt = sim.slabs[i];
     const def = sim.map.slabs[i];
+    // moving slabs follow the match clock, so every client already has them exactly;
+    // only sinking / tilting state needs to travel
     const active =
-      def.type === 'moving' ||
       rt.sinkPhase !== 'idle' ||
       rt.permanentlySunk ||
-      Math.abs(rt.tiltX) + Math.abs(rt.tiltZ) > 0.002 ||
-      Math.abs(rt.y - def.y) > 0.001;
+      (def.type !== 'moving' && (Math.abs(rt.tiltX) + Math.abs(rt.tiltZ) > 0.002 || Math.abs(rt.y - def.y) > 0.001));
     if (active) tail[i] = 3;
     if (tail[i] > 0) {
       if (!active) tail[i]--;

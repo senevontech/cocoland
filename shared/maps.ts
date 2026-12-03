@@ -1,4 +1,4 @@
-import type { MapDefinition, MapId, MapTheme, SlabDefinition, SlabStyle } from './types.js';
+import type { CurrentDefinition, MapDefinition, MapId, MapTheme, RelicDefinition, SlabDefinition, SlabStyle, TideConfig, WhirlpoolDefinition } from './types.js';
 
 export class SeededRng {
   private state: number;
@@ -316,6 +316,163 @@ export function buildArchipelago(spec: ArchipelagoSpec): { slabs: SlabDefinition
   return { slabs, size };
 }
 
+// --- Objectives & lake events ------------------------------------------------
+//
+// Added on top of every archipelago, all deterministic from the map seed:
+//  - whirlpools: a stretch of one route spins around a whirlpool beside it
+//  - relic bridges: stepping stones between two neighbouring routes with a relic island halfway
+//  - currents: bands of fast water that push swimmers and jumpers sideways
+//  - tidal waves (see TideConfig)
+
+export const RELIC_COUNT = 5;
+const WHIRLPOOLS = 2;
+const WHIRL_RADIUS = 7.5;
+
+/** Main slab of each route, by route index (`${prefix}-r${n}-${row}-m`). */
+function routeMains(slabs: SlabDefinition[]): Map<number, SlabDefinition[]> {
+  const routes = new Map<number, SlabDefinition[]>();
+  for (const s of slabs) {
+    const m = /-r(\d+)-\d+-m$/.exec(s.id);
+    if (!m) continue;
+    const r = Number(m[1]);
+    if (!routes.has(r)) routes.set(r, []);
+    routes.get(r)!.push(s);
+  }
+  return routes;
+}
+
+/** Footing that stays put: plain stones, crumbling stones and checkpoint islands */
+const isStaticFooting = (s: SlabDefinition) => s.type !== 'moving' && !s.moveAxis && s.style !== 'vent';
+
+function nearestByZ(list: SlabDefinition[], z: number, ok: (s: SlabDefinition) => boolean): SlabDefinition | null {
+  let best: SlabDefinition | null = null;
+  for (const s of list) if (ok(s) && (!best || Math.abs(s.z - z) < Math.abs(best.z - z))) best = s;
+  return best;
+}
+
+function addWhirlpools(slabs: SlabDefinition[], size: number, seed: number): WhirlpoolDefinition[] {
+  const rng = new SeededRng(seed + 777);
+  const routes = routeMains(slabs);
+  const ids = [...routes.keys()].sort((a, b) => a - b);
+  const out: WhirlpoolDefinition[] = [];
+  // only plain footing joins the carousel; rafts, tide stones, vents and checkpoints keep their own rules
+  const joins = (s: SlabDefinition) => s.type !== 'checkpoint' && s.type !== 'moving' && s.style !== 'vent';
+  for (let w = 0; w < WHIRLPOOLS && ids.length; w++) {
+    // try a few spots until one has a ring of slabs to spin
+    for (let attempt = 0; attempt < 24; attempt++) {
+      const route = routes.get(ids[Math.floor(rng.next() * ids.length)])!;
+      const z = size * (w === 0 ? 0.4 : 0.7) + rng.range(-8, 8);
+      const anchor = nearestByZ(route, z, joins);
+      if (!anchor) continue;
+      const side = rng.next() < 0.5 ? -1 : 1;
+      const cx = anchor.x + side * 3.5;
+      const cz = anchor.z;
+      const ring = slabs.filter((s) => joins(s) && Math.hypot(s.x - cx, s.z - cz) <= WHIRL_RADIUS);
+      if (ring.length < 2) continue;
+      const spin = (rng.next() < 0.5 ? -1 : 1) * rng.range(0.26, 0.36);
+      for (const s of ring) {
+        const dx = s.x - cx;
+        const dz = s.z - cz;
+        s.type = 'moving';
+        s.moveAxis = 'orbit';
+        s.orbitX = cx;
+        s.orbitZ = cz;
+        s.moveRange = Math.round(Math.hypot(dx, dz) * 1000) / 1000;
+        s.moveSpeed = spin;
+        s.movePhase = Math.atan2(dz, dx);
+      }
+      out.push({ x: cx, z: cz, radius: WHIRL_RADIUS, spin });
+      break;
+    }
+  }
+  return out;
+}
+
+/** Stepping-stone bridges between neighbouring routes, each with a relic island halfway. */
+function addRelicBridges(slabs: SlabDefinition[], size: number, prefix: string, seed: number, skin: Skin): RelicDefinition[] {
+  const rng = new SeededRng(seed + 4242);
+  const routes = routeMains(slabs);
+  const ids = [...routes.keys()].sort((a, b) => a - b);
+  if (ids.length < 2) return [];
+  const gaps = ids.length - 1;
+  const order = Array.from({ length: gaps }, (_, i) => i);
+  for (let i = order.length - 1; i > 0; i--) {
+    const j = Math.floor(rng.next() * (i + 1));
+    [order[i], order[j]] = [order[j], order[i]];
+  }
+  const relics: RelicDefinition[] = [];
+  // a slab already standing right where a stone would go serves as that step
+  const covered = (x: number, z: number) => slabs.some((s) => s.type !== 'moving' && Math.abs(s.x - x) < 1.2 && Math.abs(s.z - z) < 1.4);
+
+  for (let k = 0; k < RELIC_COUNT; k++) {
+    const g = order[k % gaps];
+    const zTarget = size * (0.17 + 0.15 * k) + rng.range(-4, 4);
+    const a = nearestByZ(routes.get(ids[g])!, zTarget, isStaticFooting);
+    // the far end lines up with the near one, so the bridge runs straight across
+    const b = a && nearestByZ(routes.get(ids[g + 1])!, a.z, isStaticFooting);
+    if (!a || !b) continue;
+    const [left, right] = a.x < b.x ? [a, b] : [b, a];
+    const x0 = left.x + left.width * 0.5;
+    const x1 = right.x - right.width * 0.5;
+    if (x1 - x0 < 10) continue;
+
+    const isleW = 4.6;
+    const midX = (x0 + x1) * 0.5;
+    const midZ = (left.z + right.z) * 0.5;
+    const isle: SlabDefinition = {
+      id: `${prefix}-br${k}-isle`,
+      type: 'solid',
+      x: midX,
+      y: 0.85,
+      z: midZ,
+      width: isleW,
+      height: 1.15,
+      depth: isleW,
+      style: skin.checkpoint,
+    };
+    const stones: SlabDefinition[] = [];
+    const stoneW = 2.3;
+    const maxGap = 3.2;
+    const span = (from: number, to: number, zFrom: number, zTo: number, part: string) => {
+      // space stones along the real (possibly diagonal) line between the two edges
+      const dxs = to - from;
+      const dzs = zTo - zFrom;
+      const len = Math.hypot(dxs, dzs);
+      const n = Math.max(0, Math.ceil((len - maxGap) / (stoneW + maxGap)));
+      const gap = (len - n * stoneW) / (n + 1);
+      for (let i = 0; i < n; i++) {
+        const f = (gap * (i + 1) + stoneW * (i + 0.5)) / len;
+        const cx = from + dxs * f;
+        const cz = zFrom + dzs * f + rng.range(-0.2, 0.2);
+        if (covered(cx, cz)) continue;
+        // later bridges crumble: every other stone sinks under you
+        const crumbly = k >= 2 && i % 2 === 1;
+        const st: SlabDefinition = crumbly
+          ? sinker(`${prefix}-br${k}-${part}${i}`, cx, cz, stoneW, 2.3, 0.7)
+          : solid(`${prefix}-br${k}-${part}${i}`, cx, cz, stoneW, 2.3, rng.range(0.66, 0.8));
+        st.style = crumbly ? skin.sinker : skin.solid;
+        stones.push(st);
+      }
+    };
+    span(x0, midX - isleW * 0.5, left.z, midZ, 'a');
+    span(midX + isleW * 0.5, x1, midZ, right.z, 'b');
+    slabs.push(isle, ...stones);
+    relics.push({ id: `relic-${k}`, x: midX, y: isle.y + 1.05, z: midZ, slabId: isle.id });
+  }
+  return relics;
+}
+
+function makeCurrents(size: number, seed: number): CurrentDefinition[] {
+  const rng = new SeededRng(seed + 991);
+  return [0.3, 0.56].map((f) => ({
+    z: Math.round(size * f + rng.range(-5, 5)),
+    halfDepth: 5,
+    speed: (rng.next() < 0.5 ? -1 : 1) * rng.range(2.6, 3.4),
+  }));
+}
+
+const DEFAULT_TIDE: TideConfig = { period: 55, warning: 4.5, speed: 26, grace: 28 };
+
 function archipelagoMap(
   base: Omit<MapDefinition, 'lakeWidth' | 'courseLength' | 'slabs' | 'monsterCount' | 'startShoreDepth' | 'finishShoreDepth' | 'shoreHeight'>,
   spec: ArchipelagoSpec,
@@ -323,6 +480,8 @@ function archipelagoMap(
 ): MapDefinition {
   const { slabs, size } = buildArchipelago(spec);
   const lakeSlabs = slabs.filter((s) => s.type !== 'checkpoint').length;
+  const whirlpools = addWhirlpools(slabs, size, spec.seed);
+  const relics = addRelicBridges(slabs, size, spec.prefix, spec.seed, spec.skin);
   return {
     ...base,
     lakeWidth: size,
@@ -332,6 +491,10 @@ function archipelagoMap(
     shoreHeight: 0.58,
     slabs,
     monsterCount: Math.max(8, Math.round(lakeSlabs / monsterDensity)),
+    relics,
+    whirlpools,
+    currents: makeCurrents(size, spec.seed),
+    tide: DEFAULT_TIDE,
   };
 }
 

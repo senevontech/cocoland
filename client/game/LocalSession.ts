@@ -138,7 +138,8 @@ export class LocalSession {
         this.sim.startShoreSubmerged,
         collectedEvents,
         frameDt,
-        this.sim.elapsed
+        this.sim.elapsed,
+        this.sim.bossSince
       );
 
       this.callbacks.onHudUpdate(this.sim, this.localId, this.inputs.scoreboardVisible);

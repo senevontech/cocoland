@@ -298,6 +298,7 @@ describe('CocoLand Physics & Rules Simulation', () => {
     p1.z = map.courseLength + 0.5;
     p1.y = map.shoreHeight;
     p1.vy = -0.1;
+    p1.relicMask = 0b111; // three relics: the gate lets them through
 
     stepSimulation(sim, new Map(), FIXED_DT);
     expect(p1.status).toBe('finished');
@@ -328,6 +329,7 @@ describe('CocoLand Physics & Rules Simulation', () => {
     fast.z = map.courseLength + 0.5;
     fast.y = map.shoreHeight;
     fast.vy = -0.1;
+    fast.relicMask = 0b111;
 
     // long after the old 5.5 s finishing countdown, the slow player is still racing
     for (let i = 0; i < 60 * 12; i++) stepSimulation(sim, new Map(), FIXED_DT);
@@ -530,5 +532,111 @@ describe('Tall men', () => {
       out = bot.grounded && !bot.swimming;
     }
     expect(out).toBe(true);
+  });
+});
+
+describe('Relics, gate, leviathan, tide', () => {
+  const map = () => getMapDefinition('emerald_lagoon');
+
+  it('keeps the finish gate shut until a player carries 3 relics', () => {
+    const m = map();
+    const sim = createInitialSimulation(m, 'race_survival', [{ id: 'p1', name: 'A', color: '#38bdf8', isBot: false }], true);
+    const p = sim.players[0];
+    p.z = m.courseLength + 0.5;
+    p.y = m.shoreHeight;
+    p.vy = -0.1;
+    stepSimulation(sim, new Map(), FIXED_DT);
+    expect(p.status).toBe('alive'); // on the shore, but not through the gate
+    p.relicMask = 0b10101;
+    p.vy = -0.1;
+    p.y = m.shoreHeight + 0.05;
+    stepSimulation(sim, new Map(), FIXED_DT);
+    expect(p.status).toBe('finished');
+  });
+
+  it('picks up a relic, and the third one wakes the leviathan which sweeps up stragglers', async () => {
+    const { bossZAt, relicCount, BOSS_RISE_DELAY } = await import('../shared/simulation.js');
+    const m = map();
+    const sim = createInitialSimulation(
+      m,
+      'race_survival',
+      [
+        { id: 'p1', name: 'A', color: '#38bdf8', isBot: false },
+        { id: 'p2', name: 'B', color: '#f97316', isBot: false },
+      ],
+      true
+    );
+    const [runner, straggler] = sim.players;
+    const relic = m.relics![2];
+    const isle = sim.slabs.find((s) => s.id === relic.slabId)!;
+    runner.relicMask = 0b00011;
+    runner.x = relic.x;
+    runner.z = relic.z;
+    runner.y = isle.y + 0.02;
+    runner.vy = -0.1;
+    runner.grounded = false;
+    stepSimulation(sim, new Map(), FIXED_DT);
+    expect(relicCount(runner)).toBe(3);
+    expect(sim.bossSince).not.toBeNull();
+
+    // the straggler idles on the start shore: the sweep line reaches them soon after it rises
+    for (let i = 0; i < 60 * (BOSS_RISE_DELAY + 5); i++) stepSimulation(sim, new Map(), FIXED_DT);
+    expect(bossZAt(sim)!).toBeGreaterThan(0);
+    expect(['catching', 'eliminated']).toContain(straggler.status);
+  });
+
+  it('relics the leviathan has swept past stop counting toward the gate', async () => {
+    const { relicsNeeded, gateOpen } = await import('../shared/simulation.js');
+    const m = map();
+    const sim = createInitialSimulation(m, 'respawn_rush', [{ id: 'p1', name: 'A', color: '#38bdf8', isBot: false }], true);
+    const p = sim.players[0];
+    p.relicMask = 0b00001; // one relic
+    expect(relicsNeeded(sim, p)).toBe(2);
+    // the leviathan has passed all but one of the others: only one more is still possible
+    const zs = m.relics!.map((r) => r.z).sort((a, b) => a - b);
+    sim.bossSince = 0;
+    sim.elapsed = 0;
+    // move the sweep line just past the 4th relic by setting the time it rose far back
+    const { bossZAt } = await import('../shared/simulation.js');
+    while ((bossZAt(sim) ?? -1) < zs[3] + 0.5) sim.elapsed += 0.5;
+    expect(relicsNeeded(sim, p)).toBeLessThanOrEqual(1);
+    p.relicMask |= 1 << m.relics!.findIndex((r) => r.z === zs[4]);
+    expect(gateOpen(sim, p)).toBe(true);
+  });
+
+  it('a tidal wave knocks grounded players but not ones jumping over it', async () => {
+    const { tideAt } = await import('../shared/simulation.js');
+    const m = map();
+    const sim = createInitialSimulation(
+      m,
+      'race_survival',
+      [
+        { id: 'low', name: 'Low', color: '#38bdf8', isBot: false },
+        { id: 'high', name: 'High', color: '#f97316', isBot: false },
+      ],
+      true
+    );
+    // jump to the moment the first wave sweeps x = 0
+    const c = m.tide!;
+    const half = m.lakeWidth * 0.5 + 6;
+    let t = c.grace + c.warning + half / c.speed;
+    const s = tideAt(m, t);
+    expect(s.phase).toBe('sweep');
+    t -= (s.front - 0) / (s.dir * c.speed); // exact crossing time of x = 0
+    sim.elapsed = t - FIXED_DT * 0.5;
+    const [low, high] = sim.players;
+    for (const p of sim.players) {
+      p.x = 0;
+      p.z = -3;
+    }
+    low.y = m.shoreHeight;
+    low.grounded = true;
+    high.y = 2.4;
+    high.grounded = false;
+    high.vy = 0.5;
+    stepSimulation(sim, new Map(), FIXED_DT);
+    expect(low.tideHit).toBe(s.index);
+    expect(Math.abs(low.vx)).toBeGreaterThan(5);
+    expect(high.tideHit).toBe(-1);
   });
 });

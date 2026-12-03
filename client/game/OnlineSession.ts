@@ -521,9 +521,8 @@ export class OnlineSession {
     const g = this.gsim;
     if (!g) return;
     const me = this.localPlayerId;
-    // moving rafts follow the match clock, so the local copy already has them exactly
-    const slabs = (s.s ?? []).filter((row) => Array.isArray(row) && g.map.slabs[row[0]]?.type !== 'moving');
-    applySnapshot({ ...s, s: slabs }, this.hostPlayers, g.monsters, g.slabs);
+    // (moving slabs' positions are recomputed from the match clock on the next local step)
+    applySnapshot(s, this.hostPlayers, g.monsters, g.slabs);
     for (let i = 0; i < g.players.length; i++) if (i !== this.localIdx && this.hostPlayers[i]) Object.assign(g.players[i], this.hostPlayers[i]);
 
     g.tick = s.k;
@@ -534,6 +533,7 @@ export class OnlineSession {
     g.wave = s.w;
     g.waveTimer = s.wt;
     g.startShoreSubmerged = s.ss;
+    g.bossSince = s.bs ?? null;
     if (Math.abs(g.elapsed - s.e) > 0.3) g.elapsed = s.e;
     this.snapAt = performance.now();
 
@@ -572,7 +572,10 @@ export class OnlineSession {
       return;
     }
     this.holdSince = 0;
+    // relics only ever add up: keep one I just picked up until the host's snapshot has it too
+    const relics = mine.relicMask | host.relicMask;
     copyHostFields(host, mine);
+    mine.relicMask = relics;
   }
 
   private guestFrame(dt: number, now: number): SimEvent[] {
@@ -676,7 +679,7 @@ export class OnlineSession {
       if (!this.sim) return; // the match ended this step
       const events = this.renderEvents;
       this.renderEvents = [];
-      this.engine.updateScene(sim.players, sim.slabs, sim.monsters, sim.startShoreSubmerged, events, dt, sim.elapsed);
+      this.engine.updateScene(sim.players, sim.slabs, sim.monsters, sim.startShoreSubmerged, events, dt, sim.elapsed, sim.bossSince);
       this.callbacks.onHudUpdate(sim, localId, this.inputs.scoreboardVisible);
       return;
     }
@@ -686,7 +689,7 @@ export class OnlineSession {
     const local = this.guestFrame(dt, now);
     const events = local.length ? [...this.renderEvents, ...local] : this.renderEvents;
     this.renderEvents = [];
-    this.engine.updateScene(this.viewPlayers, g.slabs, this.viewMonsters, g.startShoreSubmerged, events, dt, g.elapsed);
+    this.engine.updateScene(this.viewPlayers, g.slabs, this.viewMonsters, g.startShoreSubmerged, events, dt, g.elapsed, g.bossSince);
     this.callbacks.onHudUpdate({ ...g, players: this.viewPlayers, monsters: this.viewMonsters }, localId, this.inputs.scoreboardVisible);
   };
 

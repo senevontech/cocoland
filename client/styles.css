@@ -2201,3 +2201,49 @@ body {
 }
 .help-btn.on { background: var(--lime); color: var(--lime-ink); text-shadow: none; }
 .help-btn.on kbd { color: var(--lime-ink); }
+
+/* --------------------------------------------------------------------------
+   Relics + bounty
+   -------------------------------------------------------------------------- */
+.hud-relics {
+  width: 170px;
+  padding: 7px 12px 9px;
+  display: grid;
+  gap: 6px;
+}
+.hud-relics[hidden] { display: none; }
+.hud-relics .row {
+  display: flex;
+  justify-content: space-between;
+  font-family: var(--mono);
+  font-size: 0.6rem;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--text-3);
+}
+.hud-relics .row b { color: var(--text); font-weight: 700; font-variant-numeric: tabular-nums; }
+.relic-gems { display: flex; gap: 6px; }
+.relic-gems i {
+  width: 12px;
+  height: 12px;
+  transform: rotate(45deg);
+  border: 1.5px solid var(--text-3);
+  transition: background 0.25s, border-color 0.25s, box-shadow 0.25s;
+}
+.relic-gems i.on {
+  background: #ffcf3a;
+  border-color: #ffcf3a;
+  box-shadow: 0 0 10px rgba(255, 207, 58, 0.7);
+}
+.relic-gate {
+  font-family: var(--mono);
+  font-size: 0.58rem;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--danger);
+}
+.relic-gate.open { color: var(--accent); }
+.hud-relics.open { box-shadow: inset 0 0 0 1px var(--accent); }
+.hud-stat .s.bounty b { color: #ffcf3a; }
+.touch-hud .hud-relics { width: 130px; padding: 5px 9px 7px; }
+.touch-hud .relic-gems i { width: 9px; height: 9px; }

@@ -116,6 +116,108 @@ export const SWIM_JUMP_SPEED = 9.4;
 /** Grace period before the first storm gust */
 export const GUST_GRACE = 6;
 
+// --- Relics, the leviathan, tidal waves, whirlpools, currents, bounties ---
+/** Relics needed to open your finish gate (of map.relics, usually 5) */
+export const RELICS_REQUIRED = 3;
+export const RELIC_PICKUP_RADIUS = 1.5;
+/** The leviathan surfaces at the start shore this long before it starts to move */
+export const BOSS_RISE_DELAY = 6;
+export const BOSS_START_Z = -6;
+export const BOSS_SPEED_START = 2.2;
+export const BOSS_SPEED_MAX = 4.8;
+/** Seconds for it to reach full speed */
+export const BOSS_ACCEL_TIME = 70;
+/** Feet below this height when the wave passes = knocked off (jumping over it is the dodge) */
+export const TIDE_CREST_Y = 1.55;
+export const TIDE_BAND = 2.2;
+export const TIDE_PUSH = 6.5;
+export const TIDE_LIFT = 3.4;
+export const TIDE_STUN = 0.45;
+/** Inward drag (m/s) on swimmers at a whirlpool's edge; under at the eye */
+export const WHIRL_PULL = 1.8;
+export const WHIRL_DROWN_R = 1.3;
+/** How hard a current takes hold of swimmers (airborne players get less) */
+export const CURRENT_GRIP = 1.6;
+export const BOUNTY_TALLMAN = 25;
+export const BOUNTY_MONSTER = 10;
+export const HUNT_HEAL = 35;
+/** After a successful hunt the harpoon recharges HUNT_BUFF_RATE x faster for HUNT_BUFF s */
+export const HUNT_BUFF = 10;
+export const HUNT_BUFF_RATE = 2.5;
+
+export function relicCount(p: PlayerState): number {
+  let n = 0;
+  for (let m = p.relicMask; m; m &= m - 1) n++;
+  return n;
+}
+
+/** Relics this map asks for (0 when it has none, or in Last Survivor) */
+export function relicsRequired(state: SimulationState): number {
+  const n = state.map.relics?.length ?? 0;
+  return state.mode === 'last_survivor' ? 0 : Math.min(RELICS_REQUIRED, n);
+}
+
+/**
+ * Relics this player still has to bring to open their gate. Relics the leviathan has already
+ * swept past are lost to everyone, so they stop counting: the gate never asks for the impossible.
+ */
+export function relicsNeeded(state: SimulationState, p: PlayerState): number {
+  const required = relicsRequired(state);
+  if (required === 0) return 0;
+  const have = relicCount(p);
+  const bossZ = bossZAt(state);
+  if (bossZ === null) return Math.max(0, required - have);
+  let reachable = 0;
+  state.map.relics!.forEach((r, i) => {
+    if (!(p.relicMask & (1 << i)) && r.z > bossZ) reachable++;
+  });
+  return Math.max(0, Math.min(required, have + reachable) - have);
+}
+
+export function gateOpen(state: SimulationState, p: PlayerState): boolean {
+  return relicsNeeded(state, p) === 0;
+}
+
+/** Where the leviathan's sweep line is (null while it sleeps). Pure function of match time. */
+export function bossZAt(state: SimulationState): number | null {
+  if (state.bossSince === null) return null;
+  const t = state.elapsed - state.bossSince - BOSS_RISE_DELAY;
+  if (t <= 0) return BOSS_START_Z;
+  const T = BOSS_ACCEL_TIME;
+  const dv = BOSS_SPEED_MAX - BOSS_SPEED_START;
+  const d = BOSS_SPEED_START * t + (t < T ? (dv * t * t) / (2 * T) : dv * (T / 2 + (t - T)));
+  return BOSS_START_Z + d;
+}
+
+export interface TideSample {
+  phase: 'none' | 'warn' | 'sweep';
+  /** Direction the wall travels along X */
+  dir: number;
+  /** X of the wave front */
+  front: number;
+  /** Which wave (each one hits a player once) */
+  index: number;
+  progress: number;
+}
+
+/** Deterministic tidal wave state from match time (no net state needed). */
+export function tideAt(map: MapDefinition, elapsed: number): TideSample {
+  const c = map.tide;
+  if (!c || elapsed < c.grace) return { phase: 'none', dir: 0, front: 0, index: -1, progress: 0 };
+  const t = elapsed - c.grace;
+  const k = Math.floor(t / c.period);
+  const local = t - k * c.period;
+  const dir = hash01(k * 5.71 + map.seed * 0.37) < 0.5 ? -1 : 1;
+  const half = map.lakeWidth * 0.5 + 6;
+  const travel = (2 * half) / c.speed;
+  if (local < c.warning) return { phase: 'warn', dir, front: -dir * half, index: k, progress: local / c.warning };
+  if (local < c.warning + travel) {
+    const s = local - c.warning;
+    return { phase: 'sweep', dir, front: -dir * half + dir * c.speed * s, index: k, progress: s / travel };
+  }
+  return { phase: 'none', dir, front: 0, index: k, progress: 0 };
+}
+
 export type VentPhase = 'idle' | 'warn' | 'erupt';
 
 /** Deterministic vent cycle: idle -> warn (bubbling) -> erupt (launch). */
@@ -155,11 +257,12 @@ export function computeTimeLimit(mode: GameMode, map: MapDefinition): number {
     case 'last_survivor':
       return 120;
     case 'respawn_rush':
-      return Math.round(45 + L * 1.1);
+      return Math.round(70 + L * 1.6);
     case 'coop':
-      return Math.round(60 + L * 1.3);
+      return Math.round(80 + L * 1.8);
     default:
-      return Math.round(40 + L * 1.0);
+      // relic detours roughly double a crossing
+      return Math.round(60 + L * 1.5);
   }
 }
 
@@ -237,6 +340,10 @@ export function createInitialSimulation(
       hurtGrace: 0,
       harpoonCooldown: 0,
       swimming: false,
+      relicMask: 0,
+      bounty: 0,
+      huntBuff: 0,
+      tideHit: -1,
       lastProcessedInputSeq: 0,
     };
   });
@@ -264,6 +371,7 @@ export function createInitialSimulation(
     winnerId: null,
     coopSuccess: null,
     endReason: null,
+    bossSince: null,
   };
 }
 
@@ -424,6 +532,15 @@ export function stepSimulation(
     }
   }
 
+  // Tidal wave telegraph / launch
+  if (state.map.tide) {
+    const now = tideAt(state.map, state.elapsed);
+    const prev = tideAt(state.map, state.elapsed - dt);
+    if (now.phase !== prev.phase && now.phase !== 'none') {
+      state.events.push({ type: now.phase === 'warn' ? 'tide_warn' : 'tide', dir: now.dir, x: now.front, y: 0, z: 0 });
+    }
+  }
+
   // 1. Update slabs (moving & sinking)
   updateSlabs(state, dt);
 
@@ -464,6 +581,14 @@ export function stepSimulation(
       if (player.respawnTimer <= 0) {
         respawnPlayer(state, player);
       }
+    }
+  }
+
+  // The leviathan takes everyone its sweep line passes
+  const bossZ = bossZAt(state);
+  if (bossZ !== null) {
+    for (const p of state.players) {
+      if (p.status === 'alive' && p.z < bossZ) takePlayer(state, p, 'boss_catch');
     }
   }
 
@@ -508,6 +633,11 @@ function updateSlabs(state: SimulationState, dt: number): void {
         rt.z = def.z + offset;
       } else if (def.moveAxis === 'y') {
         rt.y = def.y + offset * 0.4;
+      } else if (def.moveAxis === 'orbit') {
+        // circling a whirlpool: rigid rotation, so gaps inside the ring never change
+        const a = phase + t * speed;
+        rt.x = (def.orbitX ?? def.x) + Math.cos(a) * range;
+        rt.z = (def.orbitZ ?? def.z) + Math.sin(a) * range;
       }
     }
 
@@ -704,6 +834,9 @@ function updateAlivePlayer(
     if (gust.phase === 'blow') player.vx += gust.dir * state.map.gust.strength * dt;
   }
 
+  applyLakeForces(state, player, dt);
+  if (player.status !== 'alive') return;
+
   // Swimming: a strong kick up out of the water is the only way back onto a slab
   if (player.swimming && player.jumpBufferTimer > 0 && player.stunTimer <= 0) {
     player.swimming = false;
@@ -859,8 +992,9 @@ function updateAlivePlayer(
       }
     }
 
-    // Finish shore reached (all modes except Last Survivor)
-    if (support.id === 'finish_shore' && state.mode !== 'last_survivor') {
+    // Finish shore reached (all modes except Last Survivor), through your own gate:
+    // without enough relics you can stand on the shore, but the gate won't let you finish
+    if (support.id === 'finish_shore' && state.mode !== 'last_survivor' && gateOpen(state, player)) {
       player.status = 'finished';
       player.finishTime = state.elapsed;
       player.maxProgressZ = state.map.courseLength;
@@ -878,6 +1012,8 @@ function updateAlivePlayer(
     resolveSlabSideWalls(state, player, slabDefMap);
   }
 
+  collectRelics(state, player);
+
   // Track forward crossing progress
   player.maxProgressZ = Math.max(player.maxProgressZ, clamp(player.z, 0, state.map.courseLength));
 
@@ -886,6 +1022,92 @@ function updateAlivePlayer(
     if (TALLMEN_RULES) startSwimming(state, player);
     else handleWaterContact(state, player);
   }
+}
+
+/** Currents, whirlpools and tidal waves acting on one player. */
+function applyLakeForces(state: SimulationState, player: PlayerState, dt: number): void {
+  const map = state.map;
+  // Currents: bands of fast water; they grip swimmers and nudge anyone jumping over them
+  if (map.currents && (player.swimming || !player.grounded)) {
+    for (const c of map.currents) {
+      if (Math.abs(player.z - c.z) > c.halfDepth) continue;
+      const k = Math.min(1, CURRENT_GRIP * (player.swimming ? 1 : 0.45) * dt);
+      player.vx += (c.speed - player.vx) * k;
+    }
+  }
+  // Whirlpools: swimmers are swept round and dragged in; at the eye they go under
+  if (map.whirlpools && player.swimming) {
+    for (const w of map.whirlpools) {
+      const dx = player.x - w.x;
+      const dz = player.z - w.z;
+      const r = Math.hypot(dx, dz);
+      if (r > w.radius + 2) continue;
+      if (r < WHIRL_DROWN_R) {
+        takePlayer(state, player, 'whirl_drown');
+        return;
+      }
+      const tx = -dz / r;
+      const tz = dx / r;
+      const swirl = w.spin * r;
+      const pull = WHIRL_PULL * (1 - r / (w.radius + 2)) + 0.4;
+      player.x += (tx * swirl - (dx / r) * pull) * dt;
+      player.z += (tz * swirl - (dz / r) * pull) * dt;
+    }
+  }
+  // Tidal wave: a wall of water sweeping along X. Jump over it, or be swept off your feet.
+  if (map.tide) {
+    const tide = tideAt(map, state.elapsed);
+    if (tide.phase === 'sweep' && player.tideHit !== tide.index && Math.abs(player.x - tide.front) < TIDE_BAND) {
+      if (player.swimming || player.y < TIDE_CREST_Y) {
+        player.tideHit = tide.index;
+        player.vx += tide.dir * TIDE_PUSH;
+        if (!player.swimming) {
+          player.vy = Math.max(player.vy, TIDE_LIFT);
+          player.grounded = false;
+          player.standingSlabId = null;
+          player.stunTimer = Math.max(player.stunTimer, TIDE_STUN);
+        }
+        state.events.push({ type: 'tide_hit', playerId: player.id, dir: tide.dir, x: player.x, y: Math.max(0, player.y), z: player.z });
+      }
+    }
+  }
+}
+
+/** Pick up any relic within reach; the first open gate wakes the leviathan. */
+function collectRelics(state: SimulationState, player: PlayerState): void {
+  const relics = state.map.relics;
+  const need = relicsRequired(state);
+  if (!relics || need === 0 || player.status !== 'alive') return;
+  for (let i = 0; i < relics.length; i++) {
+    const bit = 1 << i;
+    if (player.relicMask & bit) continue;
+    const r = relics[i];
+    if (Math.abs(player.x - r.x) > RELIC_PICKUP_RADIUS || Math.abs(player.z - r.z) > RELIC_PICKUP_RADIUS) continue;
+    if (player.y < r.y - 2.2 || player.y > r.y + 1.2) continue;
+    player.relicMask |= bit;
+    state.events.push({ type: 'relic', playerId: player.id, dir: i, x: r.x, y: r.y, z: r.z });
+    if (relicCount(player) === need) {
+      state.events.push({ type: 'gate_open', playerId: player.id, x: player.x, y: player.y, z: player.z });
+      if (state.bossSince === null) {
+        state.bossSince = state.elapsed;
+        state.events.push({ type: 'boss_rise', playerId: player.id, x: 0, y: 0, z: BOSS_START_Z });
+      }
+    }
+  }
+}
+
+/** Taken by the lake itself (leviathan, whirlpool): no monster involved. */
+function takePlayer(state: SimulationState, player: PlayerState, type: 'boss_catch' | 'whirl_drown'): void {
+  player.status = 'catching';
+  player.catchTimer = CATCH_DURATION * 1.6;
+  player.grounded = false;
+  player.standingSlabId = null;
+  player.swimming = false;
+  player.vx = 0;
+  player.vy = 0;
+  player.vz = 0;
+  player.deaths += 1;
+  state.events.push({ type, playerId: player.id, x: player.x, y: Math.max(0, player.y), z: player.z });
 }
 
 /** Into the water: no damage, but every tall man in range is coming. */
@@ -1003,7 +1225,8 @@ function resolveSlabSideWalls(
 function tickPlayerHealth(player: PlayerState, dt: number): void {
   player.sinceHurt += dt;
   player.hurtGrace = Math.max(0, player.hurtGrace - dt);
-  player.harpoonCooldown = Math.max(0, player.harpoonCooldown - dt);
+  player.harpoonCooldown = Math.max(0, player.harpoonCooldown - dt * (player.huntBuff > 0 ? HUNT_BUFF_RATE : 1));
+  player.huntBuff = Math.max(0, player.huntBuff - dt);
   if (player.sinceHurt >= HEALTH_REGEN_DELAY && player.health < PLAYER_MAX_HEALTH) {
     player.health = Math.min(PLAYER_MAX_HEALTH, player.health + HEALTH_REGEN_RATE * dt);
   }
@@ -1214,6 +1437,27 @@ export function triggerWaterMonsterCatch(state: SimulationState, player: PlayerS
 }
 
 function respawnPlayer(state: SimulationState, player: PlayerState): void {
+  // never respawn behind the leviathan: move up to the nearest checkpoint island ahead of it
+  const bossZ = bossZAt(state);
+  if (bossZ !== null && player.checkpointZ < bossZ + 8) {
+    let best: SlabRuntimeState | null = null;
+    let bestScore = Infinity;
+    for (let i = 0; i < state.slabs.length; i++) {
+      if (state.map.slabs[i].type !== 'checkpoint') continue;
+      const rt = state.slabs[i];
+      if (rt.z < bossZ + 8) continue;
+      const score = (rt.z - bossZ) + Math.abs(rt.x - player.x) * 0.5;
+      if (score < bestScore) {
+        bestScore = score;
+        best = rt;
+      }
+    }
+    if (best) {
+      player.checkpointX = best.x;
+      player.checkpointY = best.y;
+      player.checkpointZ = best.z;
+    }
+  }
   const jitter = ((player.deaths % 3) - 1) * 0.85;
   player.x = player.checkpointX + jitter;
   player.y = player.checkpointY + 0.15;
@@ -1358,6 +1602,12 @@ function processHarpoons(state: SimulationState, inputsByPlayerId: Map<string, P
       target.actionTimer = HARPOON_STUN;
       target.targetPlayerId = null;
       target.jawOpen = 0.6;
+      // Bounty: points, a patch-up, and a hunter's rhythm (faster harpoon) for a while
+      const points = target.kind === 'tallman' ? BOUNTY_TALLMAN : BOUNTY_MONSTER;
+      thrower.bounty += points;
+      thrower.health = Math.min(PLAYER_MAX_HEALTH, thrower.health + HUNT_HEAL);
+      thrower.huntBuff = HUNT_BUFF;
+      state.events.push({ type: 'bounty', playerId: thrower.id, monsterId: target.id, dir: points, x: target.x, y: 0, z: target.z });
     }
     state.events.push({
       type: 'harpoon',
@@ -2170,6 +2420,11 @@ function evaluateMatchState(state: SimulationState, dt: number): void {
       finalizeMatch(state, 'Time expired!');
       return;
     }
+    const bossZ = bossZAt(state);
+    if (bossZ !== null && bossZ > state.map.courseLength + 2) {
+      finalizeMatch(state, 'The leviathan swept the lake!');
+      return;
+    }
   } else if (state.mode === 'last_survivor') {
     if (state.players.length > 1 && activePlayers.length <= 1) {
       const last = alivePlayers[0] ?? activePlayers[0];
@@ -2233,16 +2488,24 @@ export function computeRankings(state: SimulationState): PlayerRanking[] {
       return b.maxProgressZ - a.maxProgressZ;
     }
 
-    // Finished players first, sorted by fastest finishTime
+    // Finished players first, fastest first; a photo finish (< 0.5 s) goes to the better hunter
     const aFin = a.finishTime !== null;
     const bFin = b.finishTime !== null;
-    if (aFin && bFin) return a.finishTime! - b.finishTime!;
+    if (aFin && bFin) {
+      const gap = a.finishTime! - b.finishTime!;
+      if (Math.abs(gap) < 0.5 && a.bounty !== b.bounty) return b.bounty - a.bounty;
+      return gap;
+    }
     if (aFin !== bFin) return aFin ? -1 : 1;
 
     // Alive ahead of eliminated
     const aActive = a.status !== 'eliminated' ? 1 : 0;
     const bActive = b.status !== 'eliminated' ? 1 : 0;
     if (aActive !== bActive) return bActive - aActive;
+
+    // Then more relics, then further across
+    const relicGap = relicCount(b) - relicCount(a);
+    if (relicGap !== 0) return relicGap;
 
     // Then furthest crossing progress
     if (Math.abs(a.maxProgressZ - b.maxProgressZ) > 0.05) {
@@ -2263,6 +2526,8 @@ export function computeRankings(state: SimulationState): PlayerRanking[] {
     survivalTime: p.survivalTime,
     deaths: p.deaths,
     shovesLanded: p.shovesLanded,
+    relics: relicCount(p),
+    bounty: p.bounty,
   }));
 }
 

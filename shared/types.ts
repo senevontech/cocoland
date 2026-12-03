@@ -71,8 +71,11 @@ export interface SlabDefinition {
   width: number;
   height: number;
   depth: number;
-  /** Movement params for 'moving' slabs */
-  moveAxis?: 'x' | 'z' | 'y';
+  /** Movement params for 'moving' slabs ('orbit': circles a whirlpool, moveRange = radius, moveSpeed = rad/s) */
+  moveAxis?: 'x' | 'z' | 'y' | 'orbit';
+  /** Whirlpool centre an 'orbit' slab circles */
+  orbitX?: number;
+  orbitZ?: number;
   moveRange?: number;
   moveSpeed?: number;
   movePhase?: number;
@@ -83,6 +86,44 @@ export interface SlabDefinition {
   /** Vent cycle length (s) and phase offset (s) for style 'vent' */
   ventPeriod?: number;
   ventPhase?: number;
+}
+
+/** A relic waiting on a relic island. Every player can take each one once (personal). */
+export interface RelicDefinition {
+  id: string;
+  x: number;
+  y: number;
+  z: number;
+  slabId: string;
+}
+
+/** Spinning water: slabs nearby circle it, swimmers are dragged in and under. */
+export interface WhirlpoolDefinition {
+  x: number;
+  z: number;
+  radius: number;
+  /** rad/s, sign = spin direction */
+  spin: number;
+}
+
+/** A band of fast water across the lake that pushes swimmers and jumpers sideways. */
+export interface CurrentDefinition {
+  z: number;
+  /** Half the band's depth along Z */
+  halfDepth: number;
+  /** m/s along X (sign = direction) */
+  speed: number;
+}
+
+/** Tidal waves: a wall of water sweeps across the lake (along X) every `period` seconds. */
+export interface TideConfig {
+  period: number;
+  /** Seconds of warning before the wave starts moving */
+  warning: number;
+  /** m/s */
+  speed: number;
+  /** First wave after this many seconds */
+  grace: number;
 }
 
 export interface MapDefinition {
@@ -107,6 +148,11 @@ export interface MapDefinition {
   gust?: GustConfig;
   /** Indoor maps clamp the camera under this ceiling height */
   ceilingY?: number;
+  /** Relics: collect RELICS_REQUIRED to open your finish gate */
+  relics?: RelicDefinition[];
+  whirlpools?: WhirlpoolDefinition[];
+  currents?: CurrentDefinition[];
+  tide?: TideConfig;
 }
 
 export interface SlabRuntimeState {
@@ -228,6 +274,14 @@ export interface PlayerState {
   harpoonCooldown: number;
   /** In the water, swimming (tall-men rules): only climbing out makes you safe */
   swimming?: boolean;
+  /** Relics this player has collected: bit i = map.relics[i] */
+  relicMask: number;
+  /** Monster bounty points */
+  bounty: number;
+  /** Seconds left of the hunter's buff (faster harpoon) after a successful hunt */
+  huntBuff: number;
+  /** Index of the last tidal wave that hit this player (each wave hits once) */
+  tideHit: number;
   lastProcessedInputSeq: number;
 }
 
@@ -264,7 +318,25 @@ export type SimEventType =
   /** A tall man snatched playerId out of the water */
   | 'tallman_grab'
   /** ...and finished them */
-  | 'tallman_kill';
+  | 'tallman_kill'
+  /** playerId picked up relic `dir` (index) */
+  | 'relic'
+  /** playerId has enough relics: their finish gate is open */
+  | 'gate_open'
+  /** The leviathan rose behind the runners */
+  | 'boss_rise'
+  /** The leviathan took playerId */
+  | 'boss_catch'
+  /** A tidal wave is coming (dir = direction it travels along X) */
+  | 'tide_warn'
+  /** ...and it is moving */
+  | 'tide'
+  /** The wave knocked playerId off their feet */
+  | 'tide_hit'
+  /** A whirlpool dragged playerId under */
+  | 'whirl_drown'
+  /** playerId earned a monster bounty (dir = points) */
+  | 'bounty';
 
 export interface SimEvent {
   type: SimEventType;
@@ -302,6 +374,8 @@ export interface SimulationState {
   winnerId: string | null;
   coopSuccess: boolean | null;
   endReason: string | null;
+  /** Match time the leviathan rose (first gate opened), or null while it sleeps */
+  bossSince: number | null;
 }
 
 export interface LobbyPlayer {
@@ -336,6 +410,8 @@ export interface PlayerRanking {
   survivalTime: number;
   deaths: number;
   shovesLanded: number;
+  relics: number;
+  bounty: number;
 }
 
 // Online wire format: see shared/netcode.ts

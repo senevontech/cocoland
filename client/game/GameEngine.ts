@@ -13,6 +13,7 @@ import { CameraController, type CameraViewMode } from '../engine/CameraControlle
 import { MonsterSystem } from '../engine/MonsterSystem';
 import { ParticleSystem } from '../engine/ParticleSystem';
 import { TextureFactory } from '../engine/TextureFactory';
+import { ObjectiveRenderer } from '../engine/ObjectiveRenderer';
 import { WorldRenderer } from '../engine/WorldRenderer';
 import { isTouchDevice, vibrate } from './TouchControls';
 
@@ -42,6 +43,7 @@ export class GameEngine {
   public readonly cameraController: CameraController;
 
   private world: WorldRenderer | null = null;
+  private objectives: ObjectiveRenderer | null = null;
   private monsters: MonsterSystem | null = null;
   private readonly wadeTimers = new Map<string, number>();
   /** Players currently drawn in a tall man's hands (their avatar is posed by him) */
@@ -157,6 +159,8 @@ export class GameEngine {
     cam.updateProjectionMatrix();
     this.monsters = new MonsterSystem(monsters);
     this.scene.add(this.monsters.root);
+    this.objectives = new ObjectiveRenderer({ map, mode, elapsed: 0, bossSince: null });
+    this.scene.add(this.objectives.root);
 
     for (const p of players) {
       const isLocal = p.id === localPlayerId;
@@ -182,6 +186,11 @@ export class GameEngine {
       this.scene.remove(this.monsters.root);
       this.monsters.dispose();
       this.monsters = null;
+    }
+    if (this.objectives) {
+      this.scene.remove(this.objectives.root);
+      this.objectives.dispose();
+      this.objectives = null;
     }
     this.wadeTimers.clear();
     this.heldPrey.clear();
@@ -210,7 +219,8 @@ export class GameEngine {
     startShoreSubmerged: boolean,
     events: SimEvent[],
     dt: number,
-    simElapsed = 0
+    simElapsed = 0,
+    bossSince: number | null = null
   ): void {
     let maxCheckpoint = 0;
     let localPlayer: PlayerState | undefined;
@@ -241,6 +251,7 @@ export class GameEngine {
       this.placeTallManPrey(monsters, players);
     }
 
+    this.objectives?.update(dt, simElapsed, bossSince, localPlayer, players, this.cameraController.camera.position);
     this.updateTallManWake(monsters, dt);
     this.syncStrikeMarkers(monsters);
     this.updateSerpentWake(monsters, dt);
@@ -614,6 +625,42 @@ export class GameEngine {
           break;
         case 'checkpoint':
           if (isLocal) SoundEngine.playCheckpoint();
+          break;
+        case 'relic':
+          if (isLocal) SoundEngine.playCheckpoint();
+          this.particles.emitDust(ev.x, ev.y, ev.z, 14);
+          break;
+        case 'gate_open':
+          if (isLocal) SoundEngine.playUiSelect();
+          break;
+        case 'boss_rise':
+          SoundEngine.playSerpentRise(1.6);
+          SoundEngine.playThunder();
+          this.cameraController.triggerShake(0.5);
+          break;
+        case 'boss_catch':
+          if (isLocal) SoundEngine.playSerpentKill();
+          this.particles.emitSplash(ev.x, 0, ev.z, 40, 1.6);
+          break;
+        case 'tide_warn':
+          SoundEngine.playGust();
+          break;
+        case 'tide':
+          SoundEngine.playThunder();
+          break;
+        case 'tide_hit':
+          if (isLocal) {
+            SoundEngine.playSplash();
+            this.cameraController.triggerShake(0.35);
+          }
+          this.particles.emitSplash(ev.x, Math.max(0, ev.y), ev.z, 20, 1.2);
+          break;
+        case 'whirl_drown':
+          SoundEngine.playSplash();
+          this.particles.emitSplash(ev.x, 0, ev.z, 30, 1.3);
+          break;
+        case 'bounty':
+          if (isLocal) SoundEngine.playUiSelect();
           break;
         case 'finish':
           if (isLocal) SoundEngine.playVictory();

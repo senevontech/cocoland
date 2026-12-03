@@ -4,8 +4,35 @@ import type {
   PlayerState,
   SimulationState,
 } from './types.js';
-import { gustAt, ventPhaseAt, VENT_ERUPT_TIME } from './simulation.js';
+import { bossZAt, gateOpen, gustAt, HARPOON_RANGE, relicsRequired, tideAt, ventPhaseAt, VENT_ERUPT_TIME } from './simulation.js';
 import type { SlabDefinition } from './types.js';
+import { getBotNav } from './botNav.js';
+
+/** How human each skill level is */
+const SKILL: Record<BotDifficulty, {
+  /** chance per second of a hesitation, and how long it lasts */
+  pauseRate: number;
+  pause: [number, number];
+  /** chance a jump is mis-aimed, and by how much (radians) */
+  misjump: number;
+  misAim: [number, number];
+  /** random weight on route choices (higher = more wrong turns) */
+  routeNoise: number;
+  /** chance of not reacting to a tidal wave */
+  tideMiss: number;
+  /** chance per frame to harpoon a tall man that is hunting this bot */
+  harpoon: number;
+}> = {
+  easy: { pauseRate: 0.1, pause: [0.5, 1.4], misjump: 0.12, misAim: [0.16, 0.3], routeNoise: 4, tideMiss: 0.45, harpoon: 0.015 },
+  normal: { pauseRate: 0.04, pause: [0.3, 0.8], misjump: 0.05, misAim: [0.14, 0.24], routeNoise: 1.6, tideMiss: 0.15, harpoon: 0.06 },
+  hard: { pauseRate: 0.012, pause: [0.2, 0.4], misjump: 0.015, misAim: [0.1, 0.18], routeNoise: 0.5, tideMiss: 0.03, harpoon: 0.2 },
+};
+
+/** Stable pseudo-random [0,1) from a number */
+function hash01(n: number): number {
+  const s = Math.sin(n * 12.9898 + 78.233) * 43758.5453;
+  return s - Math.floor(s);
+}
 
 /** Seconds until a vent next erupts (0 while erupting). */
 function timeToEruption(def: SlabDefinition, elapsed: number): number {
@@ -21,6 +48,14 @@ interface BotMemory {
   targetSlabId: string | null;
   rethinkTimer: number;
   wobblePhase: number;
+  /** relic being chased (-1: heading for the finish) */
+  goalRelic: number;
+  pauseTimer: number;
+  /** yaw error held through a mis-aimed jump */
+  aimErr: number;
+  /** route-noise epoch: changes every few seconds so wrong turns aren't constant */
+  epoch: number;
+  epochTimer: number;
 }
 
 export class BotController {
@@ -38,6 +73,11 @@ export class BotController {
         targetSlabId: null,
         rethinkTimer: 0,
         wobblePhase: (bot.id.charCodeAt(bot.id.length - 1) || 1) * 1.37,
+        goalRelic: -1,
+        pauseTimer: 0,
+        aimErr: 0,
+        epoch: 0,
+        epochTimer: 0,
       };
       this.memoryById.set(bot.id, mem);
     }
@@ -61,8 +101,46 @@ export class BotController {
       };
     }
 
+    const skill = SKILL[difficulty];
+    mem.epochTimer -= dt;
+    if (mem.epochTimer <= 0) {
+      mem.epoch += 1;
+      mem.epochTimer = 3 + hash01(mem.epoch + mem.wobblePhase) * 2;
+    }
+    this.chooseGoal(state, bot, mem);
+
+    // Hunted by a tall man: put a harpoon in him (bounty, heal, and he stops for a while)
+    if (bot.harpoonCooldown <= 0 && bot.stunTimer <= 0) {
+      for (const m of state.monsters) {
+        if (m.kind !== 'tallman' || m.targetPlayerId !== bot.id || (m.mode !== 'hunting' && m.mode !== 'grabbing')) continue;
+        if (Math.hypot(m.x - bot.x, m.z - bot.z) > HARPOON_RANGE * 0.9) continue;
+        if (Math.random() < skill.harpoon) {
+          return { seq: mem.seq, moveX: 0, moveZ: 0, yaw: Math.atan2(m.x - bot.x, m.z - bot.z), jump: false, sprint: false, shove: false, harpoon: true };
+        }
+      }
+    }
+
     // In the water: swim hard for the nearest footing and kick up onto it
     if (bot.swimming) return this.swimToSafety(state, bot, mem);
+
+    // Standing on the island of the relic we came for: walk to it
+    if (bot.grounded && mem.goalRelic >= 0 && bot.standingSlabId === state.map.relics?.[mem.goalRelic]?.slabId) {
+      const r = state.map.relics![mem.goalRelic];
+      return { seq: mem.seq, moveX: 0, moveZ: 1, yaw: Math.atan2(r.x - bot.x, r.z - bot.z), jump: false, sprint: false, shove: false };
+    }
+
+    // Human hesitation: now and then a bot stops to think (never on failing footing)
+    if (bot.grounded) {
+      if (mem.pauseTimer > 0) {
+        mem.pauseTimer -= dt;
+        const footing = state.slabs.find((s) => s.id === bot.standingSlabId);
+        if (!footing || footing.sinkPhase === 'idle') {
+          return { seq: mem.seq, moveX: 0, moveZ: 0, yaw: bot.yaw, jump: false, sprint: false, shove: false };
+        }
+      } else if (Math.random() < skill.pauseRate * dt) {
+        mem.pauseTimer = skill.pause[0] + Math.random() * (skill.pause[1] - skill.pause[0]);
+      }
+    }
 
     // Choose target point (either Finish Shore or best next safe slab)
     // Mid-air: commit to the slab chosen at takeoff instead of retargeting further ahead
@@ -212,6 +290,24 @@ export class BotController {
       }
     }
 
+    // Tidal wave coming: hop as the wall arrives (some bots don't see it in time)
+    if (bot.grounded && state.map.tide) {
+      const tide = tideAt(state.map, state.elapsed);
+      if (tide.phase === 'sweep' && bot.tideHit !== tide.index) {
+        const ahead = (bot.x - tide.front) * tide.dir;
+        const tta = ahead / state.map.tide.speed;
+        const missed = hash01(tide.index * 31.7 + mem.wobblePhase * 7.3) < skill.tideMiss;
+        if (!missed && tta > 0 && tta < 0.42) shouldJump = true;
+      }
+    }
+
+    // A mis-judged jump: the aim drifts off by a little for the whole leap
+    if (bot.grounded) {
+      mem.aimErr = shouldJump && Math.random() < skill.misjump
+        ? (Math.random() < 0.5 ? -1 : 1) * (skill.misAim[0] + Math.random() * (skill.misAim[1] - skill.misAim[0]))
+        : 0;
+    }
+
     // In camera-relative space where yaw = desiredYaw, moveZ=1 drives directly toward target
     const moveZ = distToTarget > 0.25 && !overTarget ? 1 : 0;
 
@@ -219,11 +315,44 @@ export class BotController {
       seq: mem.seq,
       moveX: 0,
       moveZ,
-      yaw: desiredYaw,
+      yaw: desiredYaw + mem.aimErr,
       jump: shouldJump,
       sprint,
       shove,
     };
+  }
+
+  /** Which relic to chase next (nearest along the jump graph), or the finish once the gate is open. */
+  private chooseGoal(state: SimulationState, bot: PlayerState, mem: BotMemory): void {
+    const need = relicsRequired(state);
+    if (need === 0 || gateOpen(state, bot)) {
+      mem.goalRelic = -1;
+      return;
+    }
+    if (mem.goalRelic >= 0 && !(bot.relicMask & (1 << mem.goalRelic)) && !bot.grounded) return;
+    const nav = getBotNav(state.map);
+    const cur = bot.standingSlabId ? state.map.slabs.findIndex((s) => s.id === bot.standingSlabId) : -1;
+    const relics = state.map.relics!;
+    const bossZ = bossZAt(state);
+    let best = -1;
+    let bestD = Infinity;
+    for (let i = 0; i < relics.length; i++) {
+      if (bot.relicMask & (1 << i)) continue;
+      // the leviathan has that one: don't run back into it
+      if (bossZ !== null && relics[i].z < bossZ + 6) continue;
+      const d = cur >= 0 ? nav.relic[i][cur] : Math.hypot(relics[i].x - bot.x, relics[i].z - bot.z) + 20;
+      if (d < bestD) {
+        bestD = d;
+        best = i;
+      }
+    }
+    mem.goalRelic = best;
+  }
+
+  /** Distance field for this bot's current goal */
+  private goalField(state: SimulationState, mem: BotMemory): Float32Array {
+    const nav = getBotNav(state.map);
+    return mem.goalRelic >= 0 ? nav.relic[mem.goalRelic] : nav.finish;
   }
 
   /** Nearest climbable edge (slab or shore), preferring footing that is further along the course. */
@@ -327,8 +456,8 @@ export class BotController {
     maxJumpReach: number,
     difficulty: BotDifficulty
   ): { id: string; x: number; z: number; halfW: number; halfD: number } {
-    // If near finish shore in non-last-survivor modes, go straight to finish!
-    if (state.mode !== 'last_survivor' && bot.z >= state.map.courseLength - 8.2) {
+    // If near finish shore (gate open) in non-last-survivor modes, go straight to finish!
+    if (state.mode !== 'last_survivor' && bot.z >= state.map.courseLength - 8.2 && gateOpen(state, bot)) {
       mem.targetSlabId = null;
       return {
         id: 'finish_shore',
@@ -381,14 +510,21 @@ export class BotController {
       if (m?.targetSlabId) crowd.set(m.targetSlabId, (crowd.get(m.targetSlabId) ?? 0) + 0.7);
     }
     let best: { id: string; x: number; z: number; halfW: number; halfD: number; score: number } | null = null;
-    const minForwardZ = bot.z + 1.0;
+    // Distance-to-goal along the jump graph: relic detours go sideways (or back), not only north
+    const field = this.goalField(state, mem);
+    const curIdx = bot.standingSlabId ? state.slabs.findIndex((s) => s.id === bot.standingSlabId) : -1;
+    const curField = curIdx >= 0 ? field[curIdx] : Infinity;
+    const noise = SKILL[difficulty].routeNoise;
 
     for (let i = 0; i < state.slabs.length; i++) {
       const rt = state.slabs[i];
       const def = state.map.slabs[i];
       if (rt.sinkPhase === 'sunk' || rt.y < 0.15) continue;
       if (rt.id === bot.standingSlabId) continue;
-      if (rt.z < minForwardZ && bot.standingSlabId !== null) continue;
+      const candField = field[i];
+      if (!Number.isFinite(candField)) continue;
+      // must bring us closer to the goal (from a shore, anything with a route to it will do)
+      if (curIdx >= 0 && Number.isFinite(curField) && candField > curField - 0.3) continue;
 
       const edgeDist = this.estimateGapToTarget(bot, {
         x: rt.x,
@@ -399,7 +535,10 @@ export class BotController {
 
       if (edgeDist > maxJumpReach + 2.4) continue;
 
-      let score = (rt.z - bot.z) * 1.4 - edgeDist * 1.15;
+      const progress = Number.isFinite(curField) ? curField - candField : -candField * 0.5;
+      let score = progress * 1.4 - edgeDist * 1.15;
+      // wrong turns: a little per-slab randomness that changes every few seconds
+      score += (hash01(i * 13.7 + mem.epoch * 3.1 + mem.wobblePhase) - 0.5) * noise;
       if (def.type !== 'checkpoint') score -= (crowd.get(rt.id) ?? 0) * (def.width < 3 ? 3.2 : 1.5);
       if (def.type === 'checkpoint') score += 6.0;
       if (def.type === 'solid') score += 1.5;
@@ -416,9 +555,6 @@ export class BotController {
         else if (tte < 0.6) score -= 22;
       }
       if (def.style === 'ice' && difficulty !== 'easy') score -= 1.2;
-      if (difficulty === 'easy') {
-        score += Math.sin(mem.wobblePhase + i) * 1.5;
-      }
 
       if (!best || score > best.score) {
         // Lead moving rafts by roughly half a jump's airtime
@@ -439,13 +575,14 @@ export class BotController {
       return best;
     }
 
-    // On a wide shore with no route in jump range: walk along the shore to the nearest route start
+    // On a wide shore with no route in jump range: walk along the shore to the route start
+    // that leads best to our goal
     if (bot.standingSlabId === 'start_shore' || (bot.grounded && bot.z < 2.3)) {
       let nearest: { x: number; d: number } | null = null;
       for (let i = 0; i < state.slabs.length; i++) {
         const rt = state.slabs[i];
-        if (rt.z > 12 || rt.y < 0.3 || rt.sinkPhase !== 'idle') continue;
-        const d = Math.abs(rt.x - bot.x) + (this.memoryById.size > 1 ? Math.sin(i + mem.wobblePhase * 0.01) * 0.2 : 0);
+        if (rt.z > 12 || rt.y < 0.3 || rt.sinkPhase !== 'idle' || !Number.isFinite(field[i])) continue;
+        const d = field[i] + Math.abs(rt.x - bot.x) * 0.4 + (this.memoryById.size > 1 ? Math.sin(i + mem.wobblePhase * 0.01) * 0.2 : 0);
         if (!nearest || d < nearest.d) nearest = { x: rt.x, d };
       }
       if (nearest) {
