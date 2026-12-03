@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { getMapDefinition } from '../shared/maps';
 import { decideMatch, MATCH_JOIN_MARGIN_MS, pickRotation, type SeekerPresence } from '../shared/matchmaking';
-import { applySnapshot, dynamicSlabIndices, inputChanged, packSnapshot, quantizeInput } from '../shared/netcode';
+import { applyKinematics, applySnapshot, copyHostFields, dynamicSlabIndices, packKinematics, packSnapshot, quantizeInput } from '../shared/netcode';
 import { createInitialSimulation, FIXED_DT, stepSimulation, type PlayerInitConfig } from '../shared/simulation';
 import type { PlayerInput } from '../shared/types';
 import { BotController } from '../shared/botAI';
@@ -71,13 +71,36 @@ describe('online snapshots', () => {
   });
 });
 
-describe('guest input', () => {
-  it('ignores jitter but notices real changes and button presses', () => {
-    const base = quantizeInput({ seq: 1, moveX: 0.51, moveZ: 1, yaw: 1.001, jump: false, sprint: false, shove: false });
-    expect(inputChanged(base, quantizeInput({ ...base, moveX: 0.52, yaw: 1.004 }))).toBe(false);
-    expect(inputChanged(base, quantizeInput({ ...base, moveX: 0 }))).toBe(true);
-    expect(inputChanged(base, quantizeInput({ ...base, jump: true }))).toBe(true);
-    expect(inputChanged(null, base)).toBe(true);
+describe('guest prediction', () => {
+  it('rounds input for the wire', () => {
+    const q = quantizeInput({ seq: 1, moveX: 0.51, moveZ: 0.99, yaw: 1.0123, jump: true, sprint: false, shove: false });
+    expect(q.moveX).toBe(0.5);
+    expect(q.moveZ).toBe(1);
+    expect(q.jump).toBe(true);
+    expect(q.harpoon).toBe(false);
+  });
+
+  it('a reported position moves only the runner, never its status or health', () => {
+    const sim = runMatch(2);
+    const host = structuredClone(sim.players[1]);
+    const guest = structuredClone(sim.players[1]);
+    guest.x += 3;
+    guest.z += 5;
+    guest.health = 999;
+    guest.status = 'finished';
+
+    // host takes the guest's reported position...
+    applyKinematics(host, JSON.parse(JSON.stringify(packKinematics(guest))));
+    expect(host.x).toBeCloseTo(guest.x, 2);
+    expect(host.z).toBeCloseTo(guest.z, 2);
+    expect(host.health).toBe(sim.players[1].health);
+    expect(host.status).toBe(sim.players[1].status);
+
+    // ...and the guest takes the host's decisions, keeping its own position
+    copyHostFields(host, guest);
+    expect(guest.health).toBe(host.health);
+    expect(guest.status).toBe(host.status);
+    expect(guest.z).toBeCloseTo(host.z, 2);
   });
 });
 

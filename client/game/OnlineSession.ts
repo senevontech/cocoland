@@ -14,15 +14,17 @@ import { BotController } from '@shared/botAI';
 import { getMapDefinition, MAP_SUMMARIES } from '@shared/maps';
 import { MATCH_FILL_TO, MATCH_MAX_PLAYERS, MATCH_WAIT_MS, pickRotation } from '@shared/matchmaking';
 import {
+  applyKinematics,
   applySnapshot,
+  copyHostFields,
   dynamicSlabIndices,
+  GUEST_SEND_HZ,
   idleInput,
-  INPUT_KEEPALIVE_MS,
-  INPUT_MAX_HZ,
-  inputChanged,
+  packKinematics,
   packSnapshot,
   quantizeInput,
   SNAPSHOT_HZ,
+  type Packed,
   type PackedSnapshot,
   type RoomMessage,
 } from '@shared/netcode';
@@ -38,7 +40,6 @@ import type {
   PlayerState,
   SimEvent,
   SimulationState,
-  SlabRuntimeState,
 } from '@shared/types';
 import { Matchmaker } from '../net/Matchmaker';
 import { RoomChannel, type RoomEvents, type RoomMe, type RoomPeer, type RoomStatus } from '../net/RoomChannel';
@@ -96,6 +97,8 @@ export class OnlineSession {
   private sim: SimulationState | null = null;
   private botAI = new BotController();
   private remoteInputs = new Map<string, PlayerInput>();
+  /** Latest position each guest reported for its own runner, applied on the next step */
+  private pendingKin = new Map<string, Packed>();
   private slabTail: number[] = [];
   private hostEvents: SimEvent[] = [];
   private simTimer = 0;
@@ -104,15 +107,20 @@ export class OnlineSession {
   private snapAccum = 0;
   private startTimer = 0;
 
-  // guest
-  private activeMap: MapDefinition | null = null;
+  // guest: a local copy of the match. My runner is predicted here (no round-trip delay);
+  // everything else comes from the host's snapshots and is smoothed for display.
+  private gsim: SimulationState | null = null;
+  private hostPlayers: PlayerState[] = [];
+  private viewPlayers: PlayerState[] = [];
+  private viewMonsters: MonsterState[] = [];
+  private localIdx = -1;
+  private gAccum = 0;
+  private sendAccum = 0;
+  private snapAt = 0;
+  private edges = { jump: false, shove: false, harpoon: false };
+  private holdSince = 0;
+  private forceHost = false;
   private activeMode: GameMode = 'race_survival';
-  private players: PlayerState[] = [];
-  private slabs: SlabRuntimeState[] = [];
-  private monsters: MonsterState[] = [];
-  private meta: Partial<SimulationState> = {};
-  private lastSent: PlayerInput | null = null;
-  private lastSentAt = 0;
 
   // both
   private renderEvents: SimEvent[] = [];
@@ -212,6 +220,22 @@ export class OnlineSession {
   }
 
   public leaveRoom(): void {
+    // the match runs in the host's browser: if the host leaves mid-race, everyone else gets
+    // the standings so far instead of a dead match
+    const sim = this.sim;
+    if (this.room?.isHost && sim && sim.phase !== 'ended') {
+      this.room.send({
+        t: 'end',
+        winnerId: computeRankings(sim)[0]?.id ?? null,
+        coopSuccess: sim.mode === 'coop' ? false : null,
+        reason: 'The host left the match. Standings so far.',
+        rankings: computeRankings(sim),
+      });
+      // let that last message go out before the channel closes
+      const room = this.room;
+      this.room = null;
+      window.setTimeout(() => room.leave(), 500);
+    }
     this.stopMatch();
     window.clearInterval(this.startTimer);
     this.mm?.leave();
@@ -249,8 +273,9 @@ export class OnlineSession {
       onMessage: (msg: RoomMessage) => {
         if (current()) this.onMessage(msg);
       },
-      onInput: (clientId: string, input: PlayerInput) => {
+      onInput: (clientId: string, input: PlayerInput, kin?: Packed) => {
         if (!current()) return;
+        if (kin) this.pendingKin.set(clientId, kin);
         const prev = this.remoteInputs.get(clientId);
         // jump / shove / harpoon are edges: keep them until a tick consumes them
         this.remoteInputs.set(clientId, {
@@ -306,9 +331,14 @@ export class OnlineSession {
     const room = this.room!;
     const s = this.settings();
     if (room.isHost && this.sim) {
-      // a guest left mid-match: their runner stands still from now on
+      // a guest left mid-match: they're out, so the race doesn't wait for them
       const present = new Set(peers.map((p) => p.clientId));
       for (const id of [...this.remoteInputs.keys()]) if (!present.has(id)) this.remoteInputs.delete(id);
+      for (const p of this.sim.players) {
+        if (!p.isBot && !present.has(p.id) && (p.status === 'alive' || p.status === 'catching' || p.status === 'respawning')) {
+          p.status = 'eliminated';
+        }
+      }
     }
     if (s?.kind === 'mm') {
       if (room.isHost && this.mm) this.mm.setHosting(room.code, s.closesAt ?? Date.now(), peers.length, !this.inMatch && peers.length < MATCH_MAX_PLAYERS);
@@ -380,18 +410,21 @@ export class OnlineSession {
 
     this.botAI = new BotController();
     this.remoteInputs.clear();
+    this.pendingKin.clear();
     this.slabTail = [];
     this.hostEvents = [];
     this.sim = createInitialSimulation(map, s.mode, configs, false);
     room.send({ t: 'start', mapId: s.mapId, seed, mode: s.mode, players: this.sim.players, monsters: this.sim.monsters });
 
-    this.beginMatch(this.sim.map, this.sim.mode, this.sim.players, this.sim.monsters);
     this.simLast = performance.now();
     this.accumulator = 0;
     this.snapAccum = 0;
-    // the simulation runs on a timer, not the render loop, so it keeps going if the host's
-    // tab is in the background (throttled, but not frozen for everyone else)
-    this.simTimer = window.setInterval(() => this.hostStep(), 16);
+    this.beginMatch(this.sim.map, this.sim.mode, this.sim.players, this.sim.monsters);
+    // The simulation steps in the render loop (smooth, in step with drawing). When the host's
+    // tab is hidden the render loop stops, so a timer keeps the match going for everyone else.
+    this.simTimer = window.setInterval(() => {
+      if (document.hidden) this.hostStep();
+    }, 50);
   }
 
   private hostStep(): void {
@@ -401,6 +434,14 @@ export class OnlineSession {
     const now = performance.now();
     this.accumulator += Math.min(0.25, (now - this.simLast) / 1000);
     this.simLast = now;
+
+    // guests move their own runners: take their latest reported position, unless the host
+    // is in the middle of knocking them back or they're no longer running
+    for (const [id, kin] of this.pendingKin) {
+      const p = sim.players.find((q) => q.id === id);
+      if (p && p.status === 'alive' && p.stunTimer <= 0) applyKinematics(p, kin);
+    }
+    this.pendingKin.clear();
 
     while (this.accumulator >= FIXED_DT) {
       this.accumulator -= FIXED_DT;
@@ -419,7 +460,7 @@ export class OnlineSession {
       if (sim.events.length) {
         this.hostEvents.push(...sim.events);
         this.renderEvents.push(...sim.events);
-        this.announce(sim.events, room.clientId);
+        this.announce(sim.events, room.clientId, sim.wave);
       }
 
       this.snapAccum += FIXED_DT;
@@ -430,7 +471,6 @@ export class OnlineSession {
       }
 
       if (sim.phase === 'ended') {
-        window.clearInterval(this.simTimer);
         const end = {
           winnerId: sim.winnerId,
           coopSuccess: sim.coopSuccess,
@@ -449,8 +489,7 @@ export class OnlineSession {
   private onMessage(msg: RoomMessage): void {
     if (this.room?.isHost) return;
     if (msg.t === 'start') {
-      const map = getMapDefinition(msg.mapId, msg.seed);
-      this.beginMatch(map, msg.mode, msg.players, msg.monsters);
+      this.beginGuest(msg.mapId, msg.seed, msg.mode, msg.players, msg.monsters);
     } else if (msg.t === 'snap' && this.inMatch) {
       this.applyGuestSnapshot(msg.s);
     } else if (msg.t === 'end' && this.inMatch) {
@@ -458,37 +497,153 @@ export class OnlineSession {
     }
   }
 
-  private applyGuestSnapshot(s: PackedSnapshot): void {
-    applySnapshot(s, this.players, this.monsters, this.slabs);
-    this.meta = {
-      tick: s.k,
-      elapsed: s.e,
-      phase: s.ph,
-      countdownTimer: s.ct,
-      timeLeft: s.tl,
-      finishingTimer: s.ft,
-      wave: s.w,
-      waveTimer: s.wt,
-      startShoreSubmerged: s.ss,
-    };
-    if (s.ev?.length) {
-      this.renderEvents.push(...s.ev);
-      this.announce(s.ev, this.localPlayerId);
-    }
+  private beginGuest(mapId: MapId, seed: number, mode: GameMode, players: PlayerState[], monsters: MonsterState[]): void {
+    const map = getMapDefinition(mapId, seed);
+    const configs: PlayerInitConfig[] = players.map((p) => ({ id: p.id, name: p.name, color: p.color, isBot: p.isBot, botDifficulty: p.botDifficulty }));
+    const g = createInitialSimulation(map, mode, configs, false);
+    g.players = structuredClone(players);
+    g.monsters = structuredClone(monsters);
+    this.gsim = g;
+    this.hostPlayers = structuredClone(players);
+    this.localIdx = players.findIndex((p) => p.id === this.localPlayerId);
+    this.viewPlayers = players.map((p, i) => (i === this.localIdx ? g.players[i] : structuredClone(p)));
+    this.viewMonsters = structuredClone(monsters);
+    this.gAccum = 0;
+    this.sendAccum = 0;
+    this.edges = { jump: false, shove: false, harpoon: false };
+    this.holdSince = 0;
+    this.forceHost = false;
+    this.snapAt = performance.now();
+    this.beginMatch(map, mode, this.viewPlayers, this.viewMonsters);
   }
 
-  private sendGuestInput(): void {
-    const room = this.room;
-    if (!room || room.isHost) return;
-    const now = performance.now();
-    const input = quantizeInput(this.inputs.sample(this.engine.cameraController.yaw));
-    const edge = input.jump || input.shove || !!input.harpoon;
-    const due = now - this.lastSentAt >= 1000 / INPUT_MAX_HZ;
-    if (edge || (due && inputChanged(this.lastSent, input)) || now - this.lastSentAt >= INPUT_KEEPALIVE_MS) {
-      room.sendInput(input);
-      this.lastSent = input;
-      this.lastSentAt = now;
+  private applyGuestSnapshot(s: PackedSnapshot): void {
+    const g = this.gsim;
+    if (!g) return;
+    const me = this.localPlayerId;
+    // moving rafts follow the match clock, so the local copy already has them exactly
+    const slabs = (s.s ?? []).filter((row) => Array.isArray(row) && g.map.slabs[row[0]]?.type !== 'moving');
+    applySnapshot({ ...s, s: slabs }, this.hostPlayers, g.monsters, g.slabs);
+    for (let i = 0; i < g.players.length; i++) if (i !== this.localIdx && this.hostPlayers[i]) Object.assign(g.players[i], this.hostPlayers[i]);
+
+    g.tick = s.k;
+    g.phase = s.ph;
+    g.countdownTimer = s.ct;
+    g.timeLeft = s.tl;
+    g.finishingTimer = s.ft;
+    g.wave = s.w;
+    g.waveTimer = s.wt;
+    g.startShoreSubmerged = s.ss;
+    if (Math.abs(g.elapsed - s.e) > 0.3) g.elapsed = s.e;
+    this.snapAt = performance.now();
+
+    const events = s.ev ?? [];
+    for (const ev of events) {
+      // the host knocked / caught / moved my runner: its word wins over my prediction
+      // (a shove names the attacker as playerId: only being shoved counts)
+      const mine = ev.type === 'shove' ? ev.targetId === me : ev.targetId === me || ev.playerId === me;
+      if (mine && HOST_OVERRIDE_EVENTS.has(ev.type)) this.forceHost = true;
     }
+    // my own jumps and landings already played locally, without the round trip
+    const fresh = events.filter((ev) => !(ev.playerId === me && (ev.type === 'jump' || ev.type === 'land')));
+    if (fresh.length) this.renderEvents.push(...fresh);
+    this.announce(events, me, s.w);
+  }
+
+  /** Keep my predicted runner in line with what the host has decided. */
+  private reconcile(now: number): void {
+    const g = this.gsim!;
+    const mine = g.players[this.localIdx];
+    const host = this.hostPlayers[this.localIdx];
+    if (!mine || !host) return;
+    if (this.forceHost || host.status !== 'alive') {
+      Object.assign(mine, host);
+      this.forceHost = false;
+      this.holdSince = 0;
+      return;
+    }
+    if (mine.status !== 'alive') {
+      // I predicted a catch / finish; give the host a moment to agree before taking its word
+      if (!this.holdSince) this.holdSince = now;
+      else if (now - this.holdSince > 1000) {
+        Object.assign(mine, host);
+        this.holdSince = 0;
+      }
+      return;
+    }
+    this.holdSince = 0;
+    copyHostFields(host, mine);
+  }
+
+  private guestFrame(dt: number, now: number): SimEvent[] {
+    const g = this.gsim!;
+    const room = this.room;
+    const mine = g.players[this.localIdx];
+    const raw = this.inputs.sample(this.engine.cameraController.yaw);
+    this.edges.jump ||= raw.jump;
+    this.edges.shove ||= raw.shove;
+    this.edges.harpoon ||= !!raw.harpoon;
+    const local: SimEvent[] = [];
+
+    // my runner moves now; shoves and harpoons are the host's call, so they aren't predicted
+    this.gAccum += dt;
+    const myInput: PlayerInput = { ...raw, shove: false, harpoon: false };
+    while (this.gAccum >= FIXED_DT) {
+      this.gAccum -= FIXED_DT;
+      const inputs = new Map<string, PlayerInput>();
+      for (const p of g.players) inputs.set(p.id, p === mine ? myInput : idleInput());
+      stepSimulation(g, inputs, FIXED_DT);
+      for (const ev of g.events) if (ev.playerId === mine?.id && (ev.type === 'jump' || ev.type === 'land')) local.push(ev);
+      this.reconcile(now);
+    }
+
+    this.sendAccum += dt;
+    if (room && mine && this.sendAccum >= 1 / GUEST_SEND_HZ) {
+      this.sendAccum = 0;
+      const input = quantizeInput({ ...raw, jump: this.edges.jump || raw.jump, shove: this.edges.shove, harpoon: this.edges.harpoon });
+      room.sendInput(input, mine.status === 'alive' ? packKinematics(mine) : undefined);
+      this.edges = { jump: false, shove: false, harpoon: false };
+    }
+
+    // everyone else: glide toward where the last snapshot says they are now
+    const k = 1 - Math.exp(-dt * 14);
+    const age = Math.min(0.25, (now - this.snapAt) / 1000);
+    for (let i = 0; i < this.viewPlayers.length; i++) {
+      if (i === this.localIdx) continue;
+      const v = this.viewPlayers[i];
+      const src = g.players[i];
+      if (!src) continue;
+      const moving = src.status === 'alive';
+      const tx = src.x + (moving ? src.vx * age : 0);
+      const ty = src.y + (moving ? src.vy * age : 0);
+      const tz = src.z + (moving ? src.vz * age : 0);
+      const { x, y, z, yaw } = v;
+      Object.assign(v, src);
+      if (Math.hypot(tx - x, tz - z) > 4) {
+        v.x = tx;
+        v.y = ty;
+        v.z = tz;
+      } else {
+        v.x = x + (tx - x) * k;
+        v.y = y + (ty - y) * k;
+        v.z = z + (tz - z) * k;
+        v.yaw = lerpAngle(yaw, src.yaw, k);
+      }
+    }
+    for (let i = 0; i < this.viewMonsters.length; i++) {
+      const v = this.viewMonsters[i];
+      const src = g.monsters[i];
+      if (!src) continue;
+      const { x, y, z, yaw } = v;
+      Object.assign(v, src);
+      if (Math.hypot(src.x - x, src.z - z) < 6) {
+        v.x = x + (src.x - x) * k;
+        v.y = y + (src.y - y) * k;
+        v.z = z + (src.z - z) * k;
+        v.yaw = lerpAngle(yaw, src.yaw, k);
+      }
+    }
+    return local;
   }
 
   // ------------------------------------------------------------------ both
@@ -500,17 +655,7 @@ export class OnlineSession {
     this.endedEmitted = false;
     this.lastWaveAnnounced = 0;
     this.renderEvents = [];
-    this.activeMap = map;
     this.activeMode = mode;
-    this.players = players;
-    this.monsters = monsters;
-    this.slabs = map.slabs.map((s) => ({
-      id: s.id, x: s.x, y: s.y, z: s.z, vx: 0, vy: 0, vz: 0, tiltX: 0, tiltZ: 0,
-      sinkPhase: 'idle', sinkTimer: 0, permanentlySunk: false,
-    }));
-    this.meta = {};
-    this.lastSent = null;
-    this.lastSentAt = 0;
     this.engine.loadMatchScene(map, mode, players, monsters, this.localPlayerId);
     this.callbacks.onMatchStart(map, mode);
     this.detachInputs = this.inputs.attach(this.engine.renderer.domElement);
@@ -526,55 +671,30 @@ export class OnlineSession {
     if (!localId) return;
 
     const sim = this.sim;
-    const events = this.renderEvents;
-    this.renderEvents = [];
-
     if (sim) {
+      this.hostStep();
+      if (!this.sim) return; // the match ended this step
+      const events = this.renderEvents;
+      this.renderEvents = [];
       this.engine.updateScene(sim.players, sim.slabs, sim.monsters, sim.startShoreSubmerged, events, dt, sim.elapsed);
       this.callbacks.onHudUpdate(sim, localId, this.inputs.scoreboardVisible);
       return;
     }
 
-    this.sendGuestInput();
-    // smooth positions between 10 Hz snapshots
-    for (const p of this.players) {
-      if (p.status === 'alive') {
-        p.x += p.vx * dt * 0.5;
-        p.z += p.vz * dt * 0.5;
-      }
-    }
-    this.engine.updateScene(this.players, this.slabs, this.monsters, !!this.meta.startShoreSubmerged, events, dt, this.meta.elapsed ?? 0);
-    if (this.activeMap) {
-      const hud: SimulationState = {
-        map: this.activeMap,
-        mode: this.activeMode,
-        phase: this.meta.phase ?? 'countdown',
-        tick: this.meta.tick ?? 0,
-        elapsed: this.meta.elapsed ?? 0,
-        countdownTimer: this.meta.countdownTimer ?? 3,
-        timeLeft: this.meta.timeLeft ?? 0,
-        finishingTimer: this.meta.finishingTimer ?? 0,
-        wave: this.meta.wave ?? 0,
-        waveTimer: this.meta.waveTimer ?? 0,
-        startShoreSubmerged: !!this.meta.startShoreSubmerged,
-        players: this.players,
-        slabs: this.slabs,
-        monsters: this.monsters,
-        events: [],
-        winnerId: null,
-        coopSuccess: null,
-        endReason: null,
-      };
-      this.callbacks.onHudUpdate(hud, localId, this.inputs.scoreboardVisible);
-    }
+    const g = this.gsim;
+    if (!g) return;
+    const local = this.guestFrame(dt, now);
+    const events = local.length ? [...this.renderEvents, ...local] : this.renderEvents;
+    this.renderEvents = [];
+    this.engine.updateScene(this.viewPlayers, g.slabs, this.viewMonsters, g.startShoreSubmerged, events, dt, g.elapsed);
+    this.callbacks.onHudUpdate({ ...g, players: this.viewPlayers, monsters: this.viewMonsters }, localId, this.inputs.scoreboardVisible);
   };
 
-  private announce(events: SimEvent[], localId: string | null): void {
+  private announce(events: SimEvent[], localId: string | null, wave: number): void {
     for (const ev of events) {
       const banner = bannerForEvent(ev, localId);
       if (banner) this.callbacks.onBanner(...banner);
     }
-    const wave = this.sim?.wave ?? this.meta.wave ?? 0;
     if (this.activeMode === 'last_survivor' && wave > this.lastWaveAnnounced) {
       this.lastWaveAnnounced = wave;
       this.callbacks.onBanner(`WAVE ${wave}: SLABS ARE SINKING!`, 'danger', 2100);
@@ -602,6 +722,25 @@ export class OnlineSession {
     window.clearInterval(this.simTimer);
     this.stopRender();
     this.sim = null;
+    this.gsim = null;
     this.inMatch = false;
   }
+}
+
+/** Events after which the host's position for my runner replaces my prediction */
+const HOST_OVERRIDE_EVENTS = new Set<SimEvent['type']>([
+  'shove',
+  'respawn',
+  'water_catch',
+  'chomp',
+  'monster_hit',
+  'monster_bite',
+  'serpent_kill',
+]);
+
+function lerpAngle(a: number, b: number, k: number): number {
+  let d = b - a;
+  while (d > Math.PI) d -= Math.PI * 2;
+  while (d < -Math.PI) d += Math.PI * 2;
+  return a + d * k;
 }

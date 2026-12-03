@@ -302,13 +302,43 @@ describe('CocoLand Physics & Rules Simulation', () => {
     stepSimulation(sim, new Map(), FIXED_DT);
     expect(p1.status).toBe('finished');
 
-    // Finishing countdown runs out -> match ends with p1 as winner
+    // The only human is done -> match ends with p1 as winner
     for (let i = 0; i < 400; i++) {
       stepSimulation(sim, new Map(), FIXED_DT);
       if (sim.phase === 'ended') break;
     }
     expect(sim.phase).toBe('ended');
     expect(sim.winnerId).toBe('p1');
+  });
+
+  it('keeps a race going after the first finish until every human is done', () => {
+    const map = getMapDefinition('emerald_lagoon');
+    const sim = createInitialSimulation(
+      map,
+      'race_survival',
+      [
+        { id: 'fast', name: 'Fast', color: '#38bdf8', isBot: false },
+        { id: 'slow', name: 'Slow', color: '#f97316', isBot: false },
+        { id: 'bot-1', name: 'Bot', color: '#10b981', isBot: true, botDifficulty: 'normal' },
+      ],
+      true
+    );
+    const [fast, slow] = sim.players;
+    fast.x = 0;
+    fast.z = map.courseLength + 0.5;
+    fast.y = map.shoreHeight;
+    fast.vy = -0.1;
+
+    // long after the old 5.5 s finishing countdown, the slow player is still racing
+    for (let i = 0; i < 60 * 12; i++) stepSimulation(sim, new Map(), FIXED_DT);
+    expect(fast.status).toBe('finished');
+    expect(sim.phase).toBe('playing');
+
+    // the last human is done -> the match ends, even though the bot is still out there
+    slow.status = 'eliminated';
+    stepSimulation(sim, new Map(), FIXED_DT);
+    expect(sim.phase).toBe('ended');
+    expect(sim.winnerId).toBe('fast');
   });
 
   it('allows AI bots to cross slabs and make meaningful lake progress', () => {

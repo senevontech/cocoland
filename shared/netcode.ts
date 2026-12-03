@@ -20,10 +20,12 @@ import type {
 
 /** Snapshot rate. 10 Hz keeps an 8-player match inside Realtime's free-tier message budget. */
 export const SNAPSHOT_HZ = 10;
-/** Guests send input at most this often (edges like jump are sent at once). */
-export const INPUT_MAX_HZ = 12;
-/** ...and at least this often, so the host notices a dropped message. */
-export const INPUT_KEEPALIVE_MS = 400;
+/**
+ * Guests report input + their own position this often. Guests move their own runner locally
+ * (no round-trip delay); the host takes the reported position and stays in charge of everything
+ * else: catches, health, shoves, checkpoints, finishing.
+ */
+export const GUEST_SEND_HZ = 15;
 
 const PLAYER_KEYS = [
   'x', 'y', 'z', 'vx', 'vy', 'vz', 'yaw', 'grounded', 'standingSlabId', 'status',
@@ -32,6 +34,14 @@ const PLAYER_KEYS = [
   'maxProgressZ', 'survivalTime', 'deaths', 'shovesLanded', 'health', 'sinceHurt', 'hurtGrace',
   'harpoonCooldown', 'swimming', 'lastProcessedInputSeq',
 ] as const satisfies readonly (keyof PlayerState)[];
+
+/** What a guest reports about its own runner */
+const KIN_KEYS = ['x', 'y', 'z', 'vx', 'vy', 'vz', 'yaw', 'grounded', 'standingSlabId'] as const satisfies readonly (keyof PlayerState)[];
+
+/** Fields only the host decides; a guest's predicted runner takes these from snapshots */
+const HOST_KEYS = PLAYER_KEYS.filter(
+  (k) => !(KIN_KEYS as readonly string[]).includes(k) && k !== 'coyoteTimer' && k !== 'jumpBufferTimer'
+) as Array<keyof PlayerState>;
 
 const MONSTER_KEYS = [
   'homeX', 'homeZ', 'x', 'y', 'z', 'yaw', 'patrolPhase', 'mode', 'targetPlayerId', 'actionTimer',
@@ -43,7 +53,7 @@ const SLAB_KEYS = [
   'x', 'y', 'z', 'vx', 'vy', 'vz', 'tiltX', 'tiltZ', 'sinkPhase', 'sinkTimer', 'permanentlySunk',
 ] as const satisfies readonly (keyof SlabRuntimeState)[];
 
-type Packed = Array<number | string | boolean | null>;
+export type Packed = Array<number | string | boolean | null>;
 
 const r3 = (v: number) => Math.round(v * 1000) / 1000;
 
@@ -118,6 +128,21 @@ export function applySnapshot(
   }
 }
 
+export function packKinematics(p: PlayerState): Packed {
+  return pack(p, KIN_KEYS);
+}
+
+export function applyKinematics(p: PlayerState, vals: unknown): void {
+  unpackInto(p, KIN_KEYS, vals);
+}
+
+/** Copy the host-decided fields (status, health, timers, progress...) from `from` onto `to`. */
+export function copyHostFields(from: PlayerState, to: PlayerState): void {
+  const src = from as unknown as Record<string, unknown>;
+  const dst = to as unknown as Record<string, unknown>;
+  for (const k of HOST_KEYS) dst[k] = src[k];
+}
+
 /**
  * Slabs worth sending this snapshot: the moving / sinking / tilted ones, plus a few snapshots
  * after they settle so the guest sees them come to rest. `tail` is the host's per-slab counter.
@@ -161,20 +186,6 @@ export function quantizeInput(input: PlayerInput): PlayerInput {
   };
 }
 
-/** True when `b` differs from `a` enough to be worth a message. */
-export function inputChanged(a: PlayerInput | null, b: PlayerInput): boolean {
-  if (!a) return true;
-  return (
-    a.moveX !== b.moveX ||
-    a.moveZ !== b.moveZ ||
-    a.yaw !== b.yaw ||
-    a.sprint !== b.sprint ||
-    (b.jump && !a.jump) ||
-    (b.shove && !a.shove) ||
-    (!!b.harpoon && !a.harpoon)
-  );
-}
-
 export function idleInput(): PlayerInput {
   return { seq: 0, moveX: 0, moveZ: 0, yaw: 0, jump: false, sprint: false, shove: false, harpoon: false };
 }
@@ -203,4 +214,6 @@ export type RoomMessage =
 export interface InputMessage {
   t: 'in';
   i: PlayerInput;
+  /** The guest's own runner (packKinematics), while it is alive */
+  s?: Packed;
 }

@@ -5,6 +5,7 @@ import { SoundEngine } from './audio/SoundEngine';
 import { MonsterAssets } from './engine/MonsterAssets';
 import { SerpentAssets } from './engine/SerpentAssets';
 import { TallManAssets } from './engine/TallManAssets';
+import { PlayerAssets } from './engine/PlayerAssets';
 import { TALLMEN_RULES } from '@shared/simulation';
 import { GameEngine } from './game/GameEngine';
 import { LocalSession, type LocalMatchOptions } from './game/LocalSession';
@@ -27,6 +28,7 @@ if (TALLMEN_RULES) {
   void MonsterAssets.load();
   void SerpentAssets.load();
 }
+void PlayerAssets.load();
 // Audio: the first gesture anywhere unlocks playback (mobile / autoplay rules) and warms the SFX cache
 const unlockAudio = () => {
   SoundEngine.unlock();

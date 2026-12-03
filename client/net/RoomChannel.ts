@@ -11,7 +11,7 @@
  * Seats: host first, then guests in join order; anyone past 8 is turned away.
  */
 import type { RealtimeChannel, SupabaseClient } from '@supabase/supabase-js';
-import type { InputMessage, RoomMessage } from '@shared/netcode';
+import type { InputMessage, Packed, RoomMessage } from '@shared/netcode';
 import type { PlayerInput } from '@shared/types';
 import { getSupabase } from './supabase';
 
@@ -36,8 +36,8 @@ export interface RoomEvents {
   /** Seated players (host first) and the host's settings */
   onPeers: (peers: RoomPeer[], meta: Record<string, unknown>) => void;
   onMessage: (msg: RoomMessage) => void;
-  /** Host only: a guest's input */
-  onInput?: (clientId: string, input: PlayerInput) => void;
+  /** Host only: a guest's input (and its own runner's position) */
+  onInput?: (clientId: string, input: PlayerInput, kin?: Packed) => void;
 }
 
 interface Presence extends RoomMe {
@@ -148,7 +148,7 @@ export class RoomChannel {
     if (this.isHost) {
       ch.on('broadcast', { event: 'in' }, ({ payload }) => {
         const msg = payload as InputMessage;
-        if (msg?.t === 'in' && msg.i && typeof msg.i === 'object') this.events.onInput?.(guestId, msg.i);
+        if (msg?.t === 'in' && msg.i && typeof msg.i === 'object') this.events.onInput?.(guestId, msg.i, Array.isArray(msg.s) ? msg.s : undefined);
       });
     }
     ch.subscribe();
@@ -225,10 +225,10 @@ export class RoomChannel {
     void this.channel?.send({ type: 'broadcast', event: 'm', payload: msg });
   }
 
-  /** Guest: my input, to the host only. */
-  sendInput(input: PlayerInput): void {
+  /** Guest: my input (and my runner's position), to the host only. */
+  sendInput(input: PlayerInput, kin?: Packed): void {
     const ch = this.inputChannels.get(this.clientId);
-    const msg: InputMessage = { t: 'in', i: input };
+    const msg: InputMessage = { t: 'in', i: input, s: kin };
     void ch?.send({ type: 'broadcast', event: 'in', payload: msg });
   }
 

@@ -171,6 +171,9 @@ export class UIManager {
       if (starts.includes(btn.id)) SoundEngine.playUiSelect();
       else SoundEngine.playUiClick();
     });
+    window.addEventListener('keydown', (e) => {
+      if (e.code === 'KeyH' && !e.repeat && this.screen === 'hud') this.toggleControls();
+    });
     window.addEventListener('resize', () => {
       const c = this.isCompact();
       if (c === this.compact) return;
@@ -1015,7 +1018,8 @@ export class UIManager {
           ${
             this.touchMode
               ? '<span></span>'
-              : `<div class="hud-panel keys" data-hz="bl">
+              : `<div class="keys-dock" data-hz="bl">
+            <div class="hud-panel keys" id="hud-keys" hidden>
             <div class="keys-row">
               <span><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> Move</span>
               <span><kbd>Space</kbd> Jump</span>
@@ -1030,6 +1034,8 @@ export class UIManager {
               <span><i class="tip-teal"></i>Glowing stones dive under</span>
               <span><i class="tip-red"></i>Never wake what's below</span>
             </div>
+            </div>
+            <button id="hud-help" class="icon-btn help-btn interactive" aria-expanded="false" aria-controls="hud-keys" title="Controls (H)">?<kbd>H</kbd></button>
           </div>`
           }
           ${
@@ -1090,6 +1096,11 @@ export class UIManager {
     });
     this.root.querySelector('#hud-exit')?.addEventListener('click', () => {
       this.handlers.onExitMatch();
+    });
+    this.root.querySelector('#hud-help')?.addEventListener('click', () => this.toggleControls());
+    // the banner is rebuilt as it changes, so its Leave button is handled here
+    this.hudEls.bannerArea?.addEventListener('click', (e) => {
+      if ((e.target as Element | null)?.closest?.('#hud-leave')) this.handlers.onExitMatch();
     });
   }
 
@@ -1317,14 +1328,22 @@ export class UIManager {
         html = `<div class="banner ${this.bannerTone}">${this.esc(this.bannerText)}</div>`;
       } else if (local?.status === 'respawning') {
         html = `<div class="banner danger">Caught<span class="sub-line">Respawn in <span class="mono" id="hud-respawn">${local.respawnTimer.toFixed(1)}</span>s</span></div>`;
-      } else if (local?.status === 'eliminated') {
-        html = `<div class="banner danger">Eliminated<span class="sub-line">Spectating · ${this.touchMode ? 'tap NEXT' : '← / → to switch'}</span></div>`;
+      } else if (local?.status === 'finished' || local?.status === 'eliminated') {
+        // done, but the race goes on until every player is done: watch, or leave
+        const waiting = this.playersStillRacing(state);
+        const switchHint = this.touchMode ? 'tap NEXT to switch' : '← / → to switch';
+        const head =
+          local.status === 'finished'
+            ? `<div class="banner success">Crossed · ${this.ordinal(this.finishPlace(state, local.id))}`
+            : `<div class="banner danger">Eliminated`;
+        const sub = waiting > 0 ? `Waiting for <span class="mono" id="hud-wait">${waiting}</span> still racing · ${switchHint}` : 'Wrapping up';
+        html = `${head}<span class="sub-line">${sub}</span><button id="hud-leave" class="banner-leave">Leave match</button></div>`;
       } else if (state.mode === 'last_survivor' && state.wave === 0) {
         html = `<div class="banner">Get onto the slabs<span class="sub-line">Shore sinks in <span class="mono" id="hud-wave">${Math.ceil(state.waveTimer)}</span>s</span></div>`;
       }
       // Rebuild only when the banner itself changes so entry animations play once;
       // live numbers inside it are patched in place.
-      const key = html.replace(/<span class="mono" id="hud-(respawn|wave)">[^<]*<\/span>/, '#');
+      const key = html.replace(/<span class="mono" id="hud-(respawn|wave|wait)">[^<]*<\/span>/, '#');
       if (key !== this.lastBannerHtml) {
         els.bannerArea.innerHTML = html;
         this.lastBannerHtml = key;
@@ -1334,6 +1353,10 @@ export class UIManager {
       } else if (state.mode === 'last_survivor' && state.wave === 0) {
         const el = els.bannerArea.querySelector('#hud-wave');
         if (el) el.textContent = String(Math.ceil(state.waveTimer));
+      } else {
+        const el = els.bannerArea.querySelector('#hud-wait');
+        const n = String(this.playersStillRacing(state));
+        if (el && el.textContent !== n) el.textContent = n;
       }
     }
 
@@ -1369,6 +1392,34 @@ export class UIManager {
         els.scoreboard.style.display = 'none';
       }
     }
+  }
+
+  /** Show / hide the controls panel (the ? button, or H) */
+  private toggleControls(): void {
+    const panel = this.root.querySelector<HTMLElement>('#hud-keys');
+    const btn = this.root.querySelector<HTMLElement>('#hud-help');
+    if (!panel || !btn) return;
+    panel.hidden = !panel.hidden;
+    btn.setAttribute('aria-expanded', String(!panel.hidden));
+    btn.classList.toggle('on', !panel.hidden);
+  }
+
+  /** Humans still on the course (what the race is waiting for); bots don't hold it open */
+  private playersStillRacing(state: SimulationState): number {
+    const humans = state.players.filter((p) => !p.isBot);
+    return (humans.length ? humans : state.players).filter(
+      (p) => p.status === 'alive' || p.status === 'catching' || p.status === 'respawning'
+    ).length;
+  }
+
+  private finishPlace(state: SimulationState, id: string): number {
+    const done = state.players.filter((p) => p.finishTime !== null).sort((a, b) => a.finishTime! - b.finishTime!);
+    return Math.max(1, done.findIndex((p) => p.id === id) + 1);
+  }
+
+  private ordinal(n: number): string {
+    const s = n % 100 >= 11 && n % 100 <= 13 ? 'th' : ['th', 'st', 'nd', 'rd'][n % 10] ?? 'th';
+    return `${n}${s}`;
   }
 
   private statusTag(status: string): string {

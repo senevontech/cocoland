@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import type { PlayerState } from '@shared/types';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import { TextureFactory } from './TextureFactory';
+import { PlayerAssets, TOPPER_NAMES, type PlayerTemplate } from './PlayerAssets';
 
 /*
  * Player avatar: a soft, hand-sculpted plasticine character. One smooth gumdrop body
@@ -174,9 +175,26 @@ function getShared(): SharedGeo {
   return shared;
 }
 
-function clayMaterial(color: THREE.ColorRepresentation, vertexColors = false): THREE.MeshPhysicalMaterial {
+/** GFX Lite (phones): plain standard clay, no sheen / clearcoat layers. Applies to avatars built afterwards. */
+let avatarLite = false;
+export function setAvatarLite(lite: boolean): void {
+  avatarLite = lite;
+}
+
+function clayMaterial(color: THREE.ColorRepresentation, vertexColors = false): THREE.MeshStandardMaterial {
   const tex = TextureFactory.getClaySet();
   const c = new THREE.Color(color);
+  if (avatarLite) {
+    return new THREE.MeshStandardMaterial({
+      color: c,
+      map: tex.map,
+      normalMap: tex.normalMap,
+      normalScale: new THREE.Vector2(0.55, 0.55),
+      roughness: 0.85,
+      metalness: 0,
+      vertexColors,
+    });
+  }
   const sheen = c.clone().lerp(new THREE.Color('#ffffff'), 0.55);
   return new THREE.MeshPhysicalMaterial({
     color: c,
@@ -196,18 +214,79 @@ function clayMaterial(color: THREE.ColorRepresentation, vertexColors = false): T
   });
 }
 
+/** Deterministic per-player look, so the same player looks the same on every client. */
+interface AvatarLook {
+  body: number;
+  arms: number;
+  /** -1 = bare head */
+  topper: number;
+  topperYaw: number;
+  /** Overall build: width (x/z) and height */
+  width: number;
+  height: number;
+  eyeSize: number;
+  pupilSize: number;
+  browTilt: number;
+  mouthWidth: number;
+  limbThickness: number;
+  accentHue: number;
+  accent2Hue: number;
+  swapAccents: boolean;
+  cheek: string;
+}
+
+function makeLook(seed: string): AvatarLook {
+  // FNV-1a hash -> mulberry32
+  let h = 2166136261;
+  for (let i = 0; i < seed.length; i++) h = Math.imul(h ^ seed.charCodeAt(i), 16777619);
+  let s = h >>> 0;
+  const rnd = () => {
+    s = (s + 0x6d2b79f5) | 0;
+    let t = Math.imul(s ^ (s >>> 15), 1 | s);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  const range = (a: number, b: number) => a + (b - a) * rnd();
+  const pick = (n: number) => Math.floor(rnd() * n);
+  return {
+    body: pick(4),
+    arms: pick(2),
+    topper: pick(6) - 1,
+    topperYaw: range(-0.6, 0.6),
+    width: range(0.92, 1.1),
+    height: range(0.93, 1.07),
+    eyeSize: range(0.9, 1.1),
+    pupilSize: range(0.85, 1.15),
+    browTilt: range(-0.2, 0.16),
+    mouthWidth: range(0.8, 1.2),
+    limbThickness: range(0.88, 1.14),
+    accentHue: 0.25 + range(-0.08, 0.08),
+    accent2Hue: 0.7 + range(-0.08, 0.08),
+    swapAccents: rnd() < 0.35,
+    cheek: ['#ee8f9c', '#f2a07b', '#e57fb0', '#f4b0a0'][pick(4)],
+  };
+}
+
 export class AvatarMesh {
   public readonly group = new THREE.Group();
   /** Lean / waddle */
   private readonly bodyPivot = new THREE.Group();
+  /** Per-player build (wider / taller), scaled about the feet */
+  private readonly shape = new THREE.Group();
+  private readonly look: AvatarLook;
   /** Squash & stretch, scaled about the feet */
   private readonly squash = new THREE.Group();
-  private readonly torsoMesh: THREE.Mesh;
+  private torsoMesh: THREE.Object3D;
   private readonly face = new THREE.Group();
-  private readonly eyes: THREE.Group[] = [];
-  private readonly pupils: THREE.Group[] = [];
-  private readonly brows: THREE.Mesh[] = [];
-  private readonly mouth: THREE.Mesh;
+  private readonly eyes: THREE.Object3D[] = [];
+  private readonly pupils: THREE.Object3D[] = [];
+  private readonly brows: THREE.Object3D[] = [];
+  /** Each brow's resting height and tilt (expressions are offsets from these) */
+  private readonly browBase: { y: number; rz: number }[] = [];
+  private mouth: THREE.Object3D;
+  private curl: THREE.Object3D | null = null;
+  private readonly colorHex: string;
+  private readonly unsubscribeModel: () => void;
   private readonly leftArm = new THREE.Group();
   private readonly rightArm = new THREE.Group();
   private readonly leftLeg = new THREE.Group();
@@ -225,7 +304,10 @@ export class AvatarMesh {
   private blinkTimer = 2 + Math.random() * 3;
   private blink = 0;
 
-  constructor(name: string, colorHex: string, isLocal: boolean) {
+  /** `seed` picks the body / topper / proportions (pass the player id so every client agrees). */
+  constructor(name: string, colorHex: string, isLocal: boolean, seed: string = name) {
+    this.colorHex = colorHex;
+    this.look = makeLook(seed);
     const g = getShared();
     const clay = clayMaterial(colorHex, true);
     const limbClay = clayMaterial(new THREE.Color(colorHex).multiplyScalar(0.92));
@@ -265,6 +347,7 @@ export class AvatarMesh {
       brow.scale.x = side;
       this.face.add(brow);
       this.brows.push(brow);
+      this.browBase.push({ y: 0.125, rz: side * -0.12 });
     }
     this.mouth = new THREE.Mesh(g.mouth, darkClay);
     // Sit the mouth on the surface: the body bulges further out below the eyes
@@ -278,6 +361,7 @@ export class AvatarMesh {
     curl.rotation.y = 0.4;
     curl.castShadow = true;
     this.squash.add(curl);
+    this.curl = curl;
 
     // Arms hang from the sides; legs are short stumps under the body
     for (const [arm, side] of [
@@ -303,13 +387,153 @@ export class AvatarMesh {
       this.squash.add(leg);
     }
 
-    this.bodyPivot.add(this.squash);
+    this.shape.add(this.squash);
+    this.bodyPivot.add(this.shape);
     this.group.add(this.bodyPivot);
 
     this.nameplate = this.createNameplate(name, colorHex);
     this.nameplate.position.set(0, 2.08, 0);
     this.nameplate.visible = !isLocal;
     this.group.add(this.nameplate);
+
+    // Swap in the Blender clay puppet as soon as it's loaded (the built-in one covers the gap)
+    this.unsubscribeModel = PlayerAssets.onReady((t) => this.applyClayModel(t));
+    void PlayerAssets.load();
+  }
+
+  /**
+   * Replaces the built-in geometry with the Blender clay puppet. The same groups (arms, legs,
+   * face, squash) keep animating it, so every pose and expression still works.
+   */
+  private applyClayModel(t: PlayerTemplate): void {
+    const look = this.look;
+    const base = new THREE.Color(this.colorHex);
+    const hsl = { h: 0, s: 0, l: 0 };
+    base.getHSL(hsl);
+    // Accents follow the player colour around the colour wheel (orange -> green / purple),
+    // each player nudged a little so two players of one colour still differ
+    let accent = new THREE.Color().setHSL((hsl.h + look.accentHue) % 1, Math.min(1, hsl.s * 0.7 + 0.1), THREE.MathUtils.clamp(hsl.l, 0.38, 0.55));
+    let accent2 = new THREE.Color().setHSL((hsl.h + look.accent2Hue) % 1, Math.min(1, hsl.s * 0.5 + 0.2), THREE.MathUtils.clamp(hsl.l * 0.7, 0.22, 0.4));
+    if (look.swapAccents) [accent, accent2] = [accent2, accent];
+    // Every mesh in the puppet carries baked ambient occlusion + mottling in its vertex colours
+    const lite = avatarLite;
+    const mats: Record<string, THREE.Material> = {
+      ClayMain: clayMaterial(base, true),
+      ClayAccent: clayMaterial(accent, true),
+      ClayAccent2: clayMaterial(accent2, true),
+      ClayCheek: clayMaterial(look.cheek, true),
+      EyeWhite: lite
+        ? new THREE.MeshStandardMaterial({ color: '#fbfaf5', roughness: 0.15, vertexColors: true })
+        : new THREE.MeshPhysicalMaterial({ color: '#fbfaf5', roughness: 0.18, clearcoat: 1, clearcoatRoughness: 0.08, vertexColors: true }),
+      Pupil: lite
+        ? new THREE.MeshStandardMaterial({ color: '#141011', roughness: 0.2, vertexColors: true })
+        : new THREE.MeshPhysicalMaterial({ color: '#141011', roughness: 0.25, clearcoat: 1, clearcoatRoughness: 0.05, vertexColors: true }),
+      Glint: new THREE.MeshBasicMaterial({ color: '#ffffff' }),
+    };
+    const make = (src: THREE.Object3D): THREE.Object3D => {
+      const o = src.clone(); // geometry is shared between all players
+      o.position.set(0, 0, 0);
+      o.rotation.set(0, 0, 0);
+      o.scale.set(1, 1, 1);
+      o.traverse((c) => {
+        const mesh = c as THREE.Mesh;
+        if (!mesh.isMesh) return;
+        const srcMat = mesh.material as THREE.Material;
+        mesh.material = mats[srcMat.name] ?? mats.ClayMain;
+        mesh.castShadow = srcMat.name.startsWith('Clay');
+        mesh.receiveShadow = true;
+      });
+      return o;
+    };
+    const part = (name: keyof PlayerTemplate['parts']) => make(t.parts[name]);
+    const pivot = (name: keyof PlayerTemplate['parts']) => t.parts[name].position;
+
+    // Build: wider / taller, about the feet
+    this.shape.scale.set(look.width, look.height, look.width);
+
+    // Body variant + head topper
+    this.squash.remove(this.torsoMesh);
+    if (this.curl) this.squash.remove(this.curl);
+    this.curl = null;
+    this.torsoMesh = make(t.bodies[look.body % t.bodies.length]);
+    this.squash.add(this.torsoMesh);
+    if (look.topper >= 0 && look.topper < t.toppers.length) {
+      const src = t.toppers[look.topper];
+      const top = make(src);
+      top.position.copy(src.position);
+      if (TOPPER_NAMES[look.topper] !== 'Top_horns') top.rotation.y = look.topperYaw;
+      this.squash.add(top);
+      this.curl = top;
+    }
+    this.nameplate.position.y = 2.08 * look.height + (this.curl ? 0.16 : 0);
+
+    // Limbs: same groups, re-pivoted to the puppet's shoulders and hips; thickness varies
+    const arms = t.arms[look.arms % t.arms.length];
+    const th = look.limbThickness;
+    for (const [grp, src] of [
+      [this.leftArm, arms.L],
+      [this.rightArm, arms.R],
+      [this.leftLeg, t.parts.LegL],
+      [this.rightLeg, t.parts.LegR],
+    ] as const) {
+      grp.clear();
+      grp.position.copy(src.position);
+      const limb = make(src);
+      limb.scale.set(th, 1, th);
+      grp.add(limb);
+    }
+
+    // Face: eyes (pupils ride inside them so blinks squash both), brows, mouth.
+    // Sizes live on the inner meshes: the groups' own transforms are driven by expressions.
+    this.face.clear();
+    this.face.position.set(0, 0, 0);
+    this.face.rotation.set(0, 0, 0);
+    this.eyes.length = 0;
+    this.pupils.length = 0;
+    this.brows.length = 0;
+    this.browBase.length = 0;
+    for (const side of ['L', 'R'] as const) {
+      const sgn = side === 'L' ? -1 : 1;
+      const eye = new THREE.Group();
+      eye.position.copy(pivot(`Eye${side}`));
+      const white = part(`Eye${side}`);
+      white.scale.setScalar(look.eyeSize);
+      eye.add(white);
+      const pupil = new THREE.Group();
+      pupil.position.copy(pivot(`Pupil${side}`)).sub(eye.position).multiplyScalar(look.eyeSize);
+      const pupilMesh = part(`Pupil${side}`);
+      pupilMesh.scale.setScalar(look.eyeSize * look.pupilSize);
+      pupil.add(pupilMesh);
+      eye.add(pupil);
+      this.face.add(eye);
+      this.eyes.push(eye);
+      this.pupils.push(pupil);
+
+      const brow = new THREE.Group();
+      brow.position.copy(pivot(`Brow${side}`));
+      brow.position.y += (look.eyeSize - 1) * 0.08;
+      brow.add(part(`Brow${side}`));
+      this.face.add(brow);
+      this.brows.push(brow);
+      this.browBase.push({ y: brow.position.y, rz: -sgn * look.browTilt });
+    }
+    const mouth = new THREE.Group();
+    mouth.position.copy(pivot('Mouth'));
+    const mouthMesh = part('Mouth');
+    mouthMesh.scale.set(look.mouthWidth, 1, 1);
+    mouth.add(mouthMesh);
+    this.face.add(mouth);
+    this.mouth = mouth;
+
+    // Arrived while already in first person: keep the body hidden
+    if (this.isFirstPersonLocal) {
+      this.torsoMesh.visible = false;
+      if (this.curl) this.curl.visible = false;
+    }
+  }
+
+  public dispose(): void {
+    this.unsubscribeModel();
   }
 
   private createNameplate(name: string, colorHex: string): THREE.Sprite {
@@ -475,8 +699,8 @@ export class AvatarMesh {
       // Brows: worried when hurt, determined while running
       const side = i === 0 ? -1 : 1;
       const worried = scared ? 0.35 : speed > 3 ? -0.18 : 0;
-      this.brows[i].rotation.z = side * (-0.12 + worried);
-      this.brows[i].position.y = 0.125 + (scared ? 0.025 : 0);
+      this.brows[i].rotation.z = this.browBase[i].rz + side * worried;
+      this.brows[i].position.y = this.browBase[i].y + (scared ? 0.025 : 0);
     }
     this.mouth.scale.set(scared ? 0.7 : 1, scared ? -1.4 : 1, 1); // frown flips the smile
 

@@ -12,7 +12,8 @@ export interface TallManTemplate {
   clips: THREE.AnimationClip[];
 }
 
-const MODEL_URL = '/models/tall-man.glb';
+/** Rigged + animated in Blender (Idle/Walk/Run/Grab/Eat/Stunned, hand_socket/mouth_socket). The old model is tall-man.glb. */
+const MODEL_URL = '/models/tall-man-v2.glb';
 
 /** Shared Draco decoder (files copied from three/examples/jsm/libs/draco/gltf into /public/draco). */
 let draco: DRACOLoader | null = null;
@@ -68,11 +69,11 @@ class TallManAssetsImpl {
       const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
       for (const m of mats) this.restyle(m as THREE.MeshStandardMaterial);
     });
-    // The Blender scene is offset from the origin: re-centre it so the feet sit at (0,0,0)
+    // Built standing on the origin: just make sure the feet sit at y=0 (x/z stay put, so
+    // the long arms don't shift the body off-centre)
     model.updateMatrixWorld(true);
     const box = new THREE.Box3().setFromObject(model);
-    const centre = box.getCenter(new THREE.Vector3());
-    model.position.set(-centre.x, -box.min.y, -centre.z);
+    model.position.set(0, -box.min.y, 0);
     const height = Math.max(0.001, box.max.y - box.min.y);
     const inner = new THREE.Group();
     inner.add(model);
@@ -89,6 +90,20 @@ class TallManAssetsImpl {
    */
   private restyle(m: THREE.MeshStandardMaterial): void {
     if (!m.isMeshStandardMaterial) return;
+    const fresh = FRESH_LOOK[m.name];
+    if (fresh) {
+      // tall-man-v2: textures/colours come straight from Blender; only tune the finish
+      m.roughness = fresh.roughness;
+      m.metalness = 0;
+      m.envMapIntensity = fresh.env ?? 0.3;
+      if (fresh.glow) {
+        if (m.emissive.getHex() === 0) m.emissive.set('#d8ecff');
+        m.emissiveIntensity = Math.max(m.emissiveIntensity, fresh.glow);
+        m.toneMapped = false;
+      }
+      m.needsUpdate = true;
+      return;
+    }
     const look = LOOK[m.name];
     if (!look) return;
     m.roughnessMap = null;
@@ -119,6 +134,17 @@ const LOOK: Record<string, { color: string; roughness: number; env?: number; emi
   TELA: { color: '#2b1d06ff', roughness: 0.9, env: 0.15 },
   // Eyes: cold pinprick glow
   'Material.004': { color: '#000000', roughness: 0.2, emissive: '#d8ecff', emissiveIntensity: 3 },
+};
+
+/** Finish for the tall-man-v2 materials (names from the Blender file). */
+const FRESH_LOOK: Record<string, { roughness: number; env?: number; glow?: number }> = {
+  // Damp, waterlogged skin
+  Skin: { roughness: 0.5, env: 0.35 },
+  Claws: { roughness: 0.4 },
+  Teeth: { roughness: 0.3, env: 0.4 },
+  Cloth: { roughness: 0.9, env: 0.15 },
+  // Glowing eye
+  Eyes: { roughness: 0.2, glow: 3 },
 };
 
 export const TallManAssets = new TallManAssetsImpl();

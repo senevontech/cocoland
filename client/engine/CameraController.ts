@@ -80,7 +80,8 @@ export class CameraController {
     dt: number
   ): void {
     let target = localPlayer;
-    if (!target || target.status === 'eliminated') {
+    // out of the race (caught for good, or crossed and waiting): watch whoever is still going
+    if (!target || target.status === 'eliminated' || target.status === 'finished') {
       const alive = allPlayers.filter((p) => p.status === 'alive' || p.status === 'catching');
       if (alive.length > 0) {
         target = alive[this.spectatorIndex % alive.length];

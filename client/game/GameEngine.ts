@@ -8,7 +8,7 @@ import type {
   SlabRuntimeState,
 } from '@shared/types';
 import { SoundEngine } from '../audio/SoundEngine';
-import { AvatarMesh } from '../engine/AvatarMesh';
+import { AvatarMesh, setAvatarLite } from '../engine/AvatarMesh';
 import { CameraController, type CameraViewMode } from '../engine/CameraController';
 import { MonsterSystem } from '../engine/MonsterSystem';
 import { ParticleSystem } from '../engine/ParticleSystem';
@@ -112,6 +112,7 @@ export class GameEngine {
 
   public applyQuality(high: boolean): void {
     this.highQuality = high;
+    setAvatarLite(!high); // players built from now on (next match) use the cheaper clay
     // 2x DPR quadruples full-screen water shading on hi-dpi desktops for little visible gain
     const maxDpr = high ? 1.5 : 1.0;
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, maxDpr));
@@ -159,7 +160,7 @@ export class GameEngine {
 
     for (const p of players) {
       const isLocal = p.id === localPlayerId;
-      const avatar = new AvatarMesh(p.name, p.color, isLocal);
+      const avatar = new AvatarMesh(p.name, p.color, isLocal, p.id);
       if (isLocal) {
         avatar.setFirstPersonLocal(this.cameraController.viewMode === 'first');
       }
@@ -186,6 +187,7 @@ export class GameEngine {
     this.heldPrey.clear();
     for (const avatar of this.avatars.values()) {
       this.scene.remove(avatar.group);
+      avatar.dispose();
     }
     this.avatars.clear();
     for (const mk of this.strikeMarkers.values()) {
@@ -219,7 +221,7 @@ export class GameEngine {
 
       let avatar = this.avatars.get(p.id);
       if (!avatar) {
-        avatar = new AvatarMesh(p.name, p.color, p.id === this.localPlayerId);
+        avatar = new AvatarMesh(p.name, p.color, p.id === this.localPlayerId, p.id);
         this.scene.add(avatar.group);
         this.avatars.set(p.id, avatar);
       }

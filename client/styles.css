@@ -1277,7 +1277,7 @@ body {
 .touch-hud .banner.count { font-size: 3.6rem; }
 
 @media (max-width: 720px), (max-height: 480px) {
-  .keys { display: none; }
+  .keys-dock { display: none; }
   .hud-mode .k { display: none; }
 }
 
@@ -2135,3 +2135,69 @@ body {
   .queue-time { font-size: min(30vh, 14vw); }
   .queue-note { display: none; }
 }
+
+/* "Leave match" inside the finished / eliminated banner */
+.banner-leave {
+  pointer-events: auto;
+  display: block;
+  margin: 12px auto 0;
+  height: 38px;
+  padding: 0 18px;
+  border: 1px solid var(--glass-line);
+  border-radius: 999px;
+  background: var(--glass);
+  color: var(--text);
+  font-family: var(--font);
+  font-size: 0.8rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  text-shadow: none;
+  cursor: pointer;
+}
+.banner-leave:hover { background: var(--lime); border-color: var(--lime); color: var(--lime-ink); }
+.touch-hud .banner-leave { height: 44px; }
+
+/* --------------------------------------------------------------------------
+   Borderless HUD: glass panels and buttons carry no outline; text shadows keep
+   them readable against the scene
+   -------------------------------------------------------------------------- */
+.hud-panel,
+.icon-btn,
+.banner,
+.lock-prompt,
+.banner-leave,
+.tbtn-sm,
+.hud-layer kbd {
+  border: 0;
+}
+.banner::after { display: none; }
+
+/* Controls: hidden behind a ? button (or H) */
+.keys-dock {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+}
+.keys[hidden] { display: none; }
+.help-btn {
+  width: auto;
+  min-width: 38px;
+  padding: 0 10px;
+  gap: 6px;
+  font-family: var(--font);
+  font-size: 1rem;
+  font-weight: 800;
+  color: var(--text);
+  text-shadow: var(--hud-shadow);
+}
+.help-btn kbd {
+  min-width: 18px;
+  height: 18px;
+  line-height: 18px;
+  font-size: 0.58rem;
+  opacity: 0.75;
+}
+.help-btn.on { background: var(--lime); color: var(--lime-ink); text-shadow: none; }
+.help-btn.on kbd { color: var(--lime-ink); }

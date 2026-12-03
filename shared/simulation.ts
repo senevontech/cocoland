@@ -2147,39 +2147,24 @@ function evaluateMatchState(state: SimulationState, dt: number): void {
   );
   const alivePlayers = state.players.filter((p) => p.status === 'alive');
 
-  if (state.mode === 'race_survival') {
-    if (finishedPlayers.length > 0 && state.phase === 'playing') {
-      state.phase = 'finishing';
-      state.finishingTimer = 5.5;
-    }
-    if (state.phase === 'finishing') {
-      state.finishingTimer -= dt;
-      if (state.finishingTimer <= 0 || activePlayers.length === 0) {
-        finalizeMatch(state, 'First finishers crossed the lake!');
-        return;
-      }
-    } else if (activePlayers.length === 0) {
-      finalizeMatch(state, 'The lake monsters claimed every contestant!');
+  // Races don't stop when the first runner crosses: they run until every human is done
+  // (finished, eliminated, or gone), so everyone gets to finish. Bots never hold a match open.
+  if (state.mode === 'race_survival' || state.mode === 'respawn_rush') {
+    const humans = state.players.filter((p) => !p.isBot);
+    const stillRacing = (humans.length > 0 ? humans : state.players).filter(
+      (p) => p.status === 'alive' || p.status === 'catching' || p.status === 'respawning'
+    );
+    if (stillRacing.length === 0) {
+      const allCrossed = finishedPlayers.length === state.players.length;
+      finalizeMatch(
+        state,
+        allCrossed
+          ? 'Everyone crossed the lake!'
+          : finishedPlayers.length > 0
+            ? 'Every explorer is done!'
+            : 'The lake monsters claimed every contestant!'
+      );
       return;
-    } else if (state.timeLeft <= 0) {
-      finalizeMatch(state, 'Time expired!');
-      return;
-    }
-  } else if (state.mode === 'respawn_rush') {
-    if (finishedPlayers.length === state.players.length) {
-      finalizeMatch(state, 'All players crossed the lake!');
-      return;
-    }
-    if (finishedPlayers.length > 0 && state.phase === 'playing') {
-      state.phase = 'finishing';
-      state.finishingTimer = 10.0;
-    }
-    if (state.phase === 'finishing') {
-      state.finishingTimer -= dt;
-      if (state.finishingTimer <= 0) {
-        finalizeMatch(state, 'Race completed!');
-        return;
-      }
     }
     if (state.timeLeft <= 0) {
       finalizeMatch(state, 'Time expired!');
