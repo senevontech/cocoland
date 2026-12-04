@@ -72,11 +72,12 @@ class ModelKitAsset {
  *   IsleGrassA, IsleGrassB, IsleMoss, IsleSand: solid stepping stones; Pillar: basalt columns;
  *   Crumble: cracked sandstone (sinking slabs); Tide: barnacled tide column; Sandbar: checkpoint / relic key.
  * In metres: Raft (x/z unit footprint, y real), Palm, ShoreA/ShoreB (24 m beach modules, lake edge at z = 0,
- * water toward +z, top at y = 0), FinishGate (posts at x = +-5.4, torch bowls at y = 4.35), StartCamp.
+ * water toward +z, top at y = 0), FinishGate (posts at x = +-5.4, torch bowls at y = 4.35), StartCamp,
+ * FlagPole (checkpoint pole on a stone cairn, base at y = 0) and FlagCloth (its flag, UV mapped, x 0.09..1.55).
  */
 export const ISLAND_PIECES = [
   'IsleGrassA', 'IsleGrassB', 'IsleMoss', 'IsleSand', 'Pillar', 'Crumble', 'Tide', 'Raft', 'Sandbar',
-  'Palm', 'ShoreA', 'ShoreB', 'FinishGate', 'StartCamp',
+  'Palm', 'ShoreA', 'ShoreB', 'FinishGate', 'StartCamp', 'FlagPole', 'FlagCloth',
 ] as const;
 export type IslandPiece = (typeof ISLAND_PIECES)[number];
 export const IslandKit = new ModelKitAsset('/models/islands.glb', 'Island kit', ISLAND_PIECES);

@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import type { GameMode, MapDefinition, SlabDefinition, SlabRuntimeState } from '@shared/types';
 import { IslandKit, type IslandPiece, type ModelKit } from './EnvAssets';
 import { getTerrainMaterial } from './TerrainMaterial';
+import { CheckpointFlags } from './CheckpointFlags';
 
 /** Which island-kit piece stands in for a slab, and how its height is scaled. */
 interface Placement {
@@ -51,6 +52,7 @@ export class IslandRenderer {
   private readonly runeMat = new THREE.MeshBasicMaterial({ color: '#ffffff', toneMapped: false });
   private readonly batches = new Map<IslandPiece, Batch>();
   private runes: THREE.InstancedMesh | null = null;
+  private flags: CheckpointFlags | null = null;
   private readonly tides: Placement[] = [];
   private readonly placements: Placement[] = [];
   private readonly disposables: Array<{ dispose(): void }> = [];
@@ -67,7 +69,8 @@ export class IslandRenderer {
     private readonly mode: GameMode,
     private readonly startShore: THREE.Group,
     private readonly finishShore: THREE.Group,
-    private readonly highQuality: boolean
+    private readonly highQuality: boolean,
+    private readonly beacon: string
   ) {
     this.material = getTerrainMaterial(highQuality);
     this.disposables.push(this.runeMat);
@@ -121,6 +124,14 @@ export class IslandRenderer {
 
     this.buildPalms(kit);
     this.buildShores(kit);
+    this.flags = new CheckpointFlags(
+      kit,
+      this.map.slabs.filter((d) => d.type === 'checkpoint'),
+      this.material,
+      this.beacon,
+      this.highQuality
+    );
+    this.root.add(this.flags.root);
   }
 
   /** A palm on the back corner of every sandy key (checkpoints and relic islands). They never move. */
@@ -191,7 +202,8 @@ export class IslandRenderer {
    * Per frame: writes the visible slabs (inside the fog, `cullR2` around the camera) into their batches.
    * Mirrors the old per-slab groups: moving slabs bob and roll, crumbling stones flash red while warning.
    */
-  public sync(slabs: SlabRuntimeState[], camX: number, camZ: number, cullR2: number, nowSec: number): void {
+  public sync(slabs: SlabRuntimeState[], camX: number, camZ: number, cullR2: number, nowSec: number, maxCheckpointReached = 0): void {
+    this.flags?.update(nowSec, maxCheckpointReached);
     if (!this.batches.size) return;
     for (const b of this.batches.values()) b.mesh.count = 0;
     let runeN = 0;
@@ -255,6 +267,7 @@ export class IslandRenderer {
     this.unsubscribe();
     for (const b of this.batches.values()) b.mesh.dispose();
     this.runes?.dispose();
+    this.flags?.dispose();
     for (const d of this.disposables) d.dispose();
     // kit geometries are shared and cached by IslandKit: never dispose them here
     this.root.clear();

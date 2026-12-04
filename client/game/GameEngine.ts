@@ -125,11 +125,33 @@ export class GameEngine {
     this.detachCamera = this.cameraController.attach(this.renderer.domElement, onModeChanged);
   }
 
+  /** True while a pointer-lock request is in flight (a second request meanwhile would be rejected). */
+  private lockPending = false;
+
+  /**
+   * Grab the mouse for camera panning. Must run inside a user click (browsers refuse it otherwise, and for
+   * about a second after the player pressed Esc); when it is refused the HUD keeps its lock prompt and the
+   * next click on the game view tries again (see main.ts).
+   */
   public requestPointerLock(): void {
     if (this.isTouch) return;
-    // Newer browsers return a Promise that rejects if lock isn't allowed right now
-    const result = this.renderer.domElement.requestPointerLock?.() as unknown as Promise<void> | undefined;
-    result?.catch?.(() => {});
+    const el = this.renderer.domElement;
+    if (document.pointerLockElement === el || this.lockPending || !el.requestPointerLock) return;
+    this.lockPending = true;
+    const settle = () => {
+      this.lockPending = false;
+      document.removeEventListener('pointerlockchange', settle);
+      document.removeEventListener('pointerlockerror', settle);
+    };
+    document.addEventListener('pointerlockchange', settle);
+    document.addEventListener('pointerlockerror', settle);
+    try {
+      // Newer browsers return a Promise that rejects if the lock isn't allowed right now
+      const result = el.requestPointerLock() as unknown as Promise<void> | undefined;
+      result?.then?.(settle, settle);
+    } catch {
+      settle();
+    }
   }
 
   public releasePointerLock(): void {

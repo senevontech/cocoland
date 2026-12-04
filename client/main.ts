@@ -170,6 +170,9 @@ function stopActiveMatches(): void {
 }
 
 function startOffline(opts: LocalMatchOptions): void {
+  // Grab the mouse first, while the Start click still counts as a user gesture: building the match scene
+  // below can take long enough on slow machines that the browser would refuse the lock afterwards.
+  engine.requestPointerLock();
   stopActiveMatches();
   menuBackdropActive = false;
   lastOfflineOpts = opts;
@@ -284,6 +287,17 @@ engine.onAfterRender = (renderer) => {
 
 engine.attachCameraControls((mode) => {
   ui.setCameraMode(mode);
+});
+
+// During a match any click on the game view grabs the mouse, not only the small lock prompt. Covers matches
+// that start without a click of ours (online / host start), a lock lost to Alt-Tab, and a rematch clicked
+// within the second after Esc when the browser refuses to re-lock.
+document.addEventListener('mousedown', (e) => {
+  if (touchMode || e.button !== 0 || ui.currentScreen !== 'hud' || engine.cameraController.pointerLocked) return;
+  const target = e.target as HTMLElement | null;
+  if (target?.closest('button, a, input, select, textarea, label')) return;
+  SoundEngine.unlock();
+  engine.requestPointerLock();
 });
 
 if (touchMode) {

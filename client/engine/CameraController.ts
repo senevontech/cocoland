@@ -23,14 +23,24 @@ export class CameraController {
   }
 
   public attach(domElement: HTMLElement, onModeChanged?: (mode: CameraViewMode) => void): () => void {
+    // Chromium can report one huge jump on the first move after the lock engages: skip it, and clamp
+    // single-event spikes so the camera never whips around.
+    let skipMoves = 0;
     const onMouseMove = (e: MouseEvent) => {
       if (document.pointerLockElement !== domElement) return;
-      this.yaw -= e.movementX * this.mouseSensitivity;
-      this.pitch = Math.max(-1.15, Math.min(1.05, this.pitch - e.movementY * this.mouseSensitivity));
+      if (skipMoves > 0) {
+        skipMoves--;
+        return;
+      }
+      const mx = Math.max(-300, Math.min(300, e.movementX));
+      const my = Math.max(-300, Math.min(300, e.movementY));
+      this.yaw -= mx * this.mouseSensitivity;
+      this.pitch = Math.max(-1.15, Math.min(1.05, this.pitch - my * this.mouseSensitivity));
     };
 
     const onPointerLockChange = () => {
       this.pointerLocked = document.pointerLockElement === domElement;
+      if (this.pointerLocked) skipMoves = 1;
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
