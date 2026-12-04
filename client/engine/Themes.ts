@@ -54,6 +54,11 @@ export interface ThemeSpec {
   lightning?: boolean;
   flicker?: boolean;
   beacon: string;
+  /**
+   * Modelled map: the slabs and beaches come from the island kit (islands.glb) and the surroundings from
+   * coco-atoll.glb instead of the code-built rocks, shores and trees.
+   */
+  modelled?: boolean;
 }
 
 export const THEMES: Record<MapTheme, ThemeSpec> = {
@@ -279,6 +284,44 @@ export const THEMES: Record<MapTheme, ThemeSpec> = {
     tideTint: '#9ab4c8',
     motes: { kind: 'snow', color: '#ffffff', count: 900, size: 0.09 },
     beacon: '#60a5fa',
+  },
+
+  atoll: {
+    sky: 'atmo',
+    sunElevation: 38,
+    sunAzimuth: 24,
+    sunColor: '#fff0d2',
+    sunIntensity: 2.5,
+    skyParams: { turbidity: 3.2, rayleigh: 1.35, mie: 0.005, mieG: 0.82 },
+    envIntensity: 0.8,
+    exposure: 1.05,
+    hemi: { sky: '#bfe6ff', ground: '#2a4a2c', intensity: 0.75 },
+    fog: { color: '#cfe6ee', near: 22, far: 110 },
+    water: {
+      shallow: '#1aa69c',
+      deep: '#06303d',
+      scatter: '#33dcc4',
+      skyZenith: '#2a72c4',
+      skyHorizon: '#c7e6f5',
+      sun: '#fff6dd',
+      caustic: '#13403a',
+      foam: '#eef9fb',
+      waveScale: 0.9,
+      clarity: 0.95,
+      lava: 0,
+    },
+    lakeBed: '#0b3a3a',
+    ridge: '#2a4a3e',
+    ground: 'sand',
+    groundTint: '#ffffff',
+    foliage: 'none',
+    bankRock: '#737b74',
+    stoneTint: '#ffffff',
+    ruinTint: '#ffffff',
+    tideTint: '#7fb3a4',
+    motes: { kind: 'pollen', color: '#fff5c8', count: 320, size: 0.15 },
+    beacon: '#38bdf8',
+    modelled: true,
   },
 
   poolrooms: {

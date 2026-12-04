@@ -137,7 +137,7 @@ function hudUpdate(state: SimulationState, localId: string, scoreboardOpen: bool
 }
 
 function loadMenuBackdrop(): void {
-  const previewMap = getMapDefinition('emerald_lagoon', 101);
+  const previewMap = getMapDefinition('coco_atoll');
   const previewSim = createInitialSimulation(previewMap, 'race_survival', [], true);
   engine.loadMatchScene(previewMap, 'race_survival', [], previewSim.monsters, null);
   menuBackdropActive = true;

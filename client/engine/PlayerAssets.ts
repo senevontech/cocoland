@@ -2,22 +2,23 @@ import * as THREE from 'three';
 import { createGLTFLoader } from './TallManAssets';
 
 /**
- * Claymation player puppet built in Blender (E:\s15\3Ds\models\cocoland\Player\player-claymate.blend):
- * a plain plasticine figure in one colour, googly eyes, hands on hips, stubby legs.
- * Each animated piece is its own node with its origin at its pivot:
- *   Body, ArmL/ArmR (shoulder), LegL/LegR (hip), EyeL/EyeR, PupilL/PupilR.
- * Every mesh carries baked ambient occlusion + clay mottling in COLOR_0 and box-projected UVs
- * for the tiling clay detail maps. Materials by name: ClayMain (player colour), EyeWhite, Pupil.
+ * Claymation player built in Blender (E:\s15\3Ds\models\cocoland\Player\player-clayman.blend, from
+ * player_model.png): a tall, skinny plasticine figure with googly eyes, a wide grin, long arms and big feet.
+ * One skinned mesh (Body) on a 42-bone skeleton, posed procedurally by AvatarMesh (no baked clips).
+ *   Bones (glTF strips the dots: "thigh.L" -> "thighL"): hips, spine, chest, neck, head, jaw,
+ *   shoulder/upper_arm/forearm/hand + index/middle/ring/pinky 1-2 + thumb1-2 (L/R), thigh/shin/foot/toes (L/R).
+ *   Rigid parts: EyeL/EyeR on the head bone (origin = eyeball centre), PupilL/PupilR inside them, Tongue on the jaw.
+ * Materials by name: ClayMain (greyscale clay atlas with baked AO + normal map; tinted with the player's colour),
+ * EyeWhite, Pupil, Tongue. Feet at y=0, facing +Z, the character's left on +X.
  */
-export const PLAYER_PARTS = ['Body', 'ArmL', 'ArmR', 'LegL', 'LegR', 'EyeL', 'EyeR', 'PupilL', 'PupilR'] as const;
-export type PlayerPartName = (typeof PLAYER_PARTS)[number];
+export const PLAYER_NODES = ['Body', 'EyeL', 'EyeR', 'PupilL', 'PupilR', 'head', 'jaw', 'hips'] as const;
 
 export interface PlayerTemplate {
-  /** Each part as exported (position = its pivot in model space, feet at y=0, facing +Z) */
-  parts: Record<PlayerPartName, THREE.Object3D>;
+  /** The whole rigged figure as loaded; clone it with SkeletonUtils.clone */
+  scene: THREE.Group;
 }
 
-const MODEL_URL = '/models/player-clay.glb';
+const MODEL_URL = '/models/player-clayman.glb';
 
 type Listener = (t: PlayerTemplate) => void;
 
@@ -31,13 +32,10 @@ class PlayerAssetsImpl {
       this.loading = createGLTFLoader()
         .loadAsync(MODEL_URL)
         .then((gltf) => {
-          const parts = {} as Record<PlayerPartName, THREE.Object3D>;
-          for (const name of PLAYER_PARTS) {
-            const o = gltf.scene.getObjectByName(name);
-            if (!o) throw new Error(`player-clay.glb is missing part ${name}`);
-            parts[name] = o;
+          for (const name of PLAYER_NODES) {
+            if (!gltf.scene.getObjectByName(name)) throw new Error(`player-clayman.glb is missing ${name}`);
           }
-          this.template = { parts };
+          this.template = { scene: gltf.scene };
           for (const l of this.listeners) l(this.template);
           this.listeners.clear();
           return this.template;

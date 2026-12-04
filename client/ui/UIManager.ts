@@ -40,14 +40,16 @@ const PLAY_TYPES: Array<{ id: PlayType; num: string; name: string; desc: string;
   { id: 'room', num: '03', name: 'Room', desc: 'play with a code', sub: 'Make a private room and share its code, or join a friend’s.' },
 ];
 
+/** Player clay colours: soft, neutral shades (dusty blue, sage, khaki, plum, warm grey, terracotta, ochre, teal) */
 export const AVATAR_COLORS = [
-  '#38bdf8',
-  '#f97316',
-  '#10b981',
-  '#f43f5e',
-  '#a855f7',
-  '#eab308',
-  '#ec4899',
+  '#678dc9',
+  '#6ab089',
+  '#a18867',
+  '#995084',
+  '#ada3aa',
+  '#c27f62',
+  '#c2a65e',
+  '#5e9ea0',
 ];
 
 export const MODE_INFO: Array<{ id: GameMode; name: string; desc: string }> = [
@@ -107,7 +109,7 @@ export class UIManager {
   private playerName = 'Explorer';
   private playerColor = AVATAR_COLORS[0];
   private selectedMode: GameMode = 'race_survival';
-  private selectedMap: MapId = 'emerald_lagoon';
+  private selectedMap: MapId = 'coco_atoll';
   private botCount = 4;
   private botDifficulty: BotDifficulty = 'normal';
   private joinCodeInput = '';

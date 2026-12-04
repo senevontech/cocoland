@@ -595,6 +595,28 @@ function createFrostbiteFjord(): MapDefinition {
   );
 }
 
+/**
+ * Coco Atoll: the modelled map. A jungle-walled lagoon (client/public/models/coco-atoll.glb) crossed on the
+ * modelled island kit (islands.glb): grassy and mossy islets, basalt columns, cracked sandstone that sinks,
+ * barnacled tide columns, bamboo rafts and sandy palm keys for checkpoints. Routes come from the same
+ * deterministic archipelago builder as every other lake, so the gameplay rules are unchanged.
+ */
+export function createCocoAtoll(): MapDefinition {
+  return archipelagoMap(
+    {
+      id: 'coco_atoll',
+      name: 'Coco Atoll',
+      description: 'A jungle-walled lagoon under a smoking volcano. Hop islets, rafts and crumbling sandstone from beach to beach.',
+      seed: 808,
+      strikeInterval: 6.4,
+      strikeWindup: 1.15,
+      theme: 'atoll',
+    },
+    { prefix: 'ca', seed: 8801, skin: SKIN_LAKE, levels: [1, 1.5, 2, 3, 3.5, 4], tier: 1 },
+    7
+  );
+}
+
 export function createPoolrooms(): MapDefinition {
   return archipelagoMap(
     {
@@ -648,6 +670,8 @@ export function getMapDefinition(mapId: MapId, seed?: number): MapDefinition {
       return createFrostbiteFjord();
     case 'poolrooms':
       return createPoolrooms();
+    case 'coco_atoll':
+      return createCocoAtoll();
     case 'procedural':
       return createProceduralMap(seed ?? 4040);
     case 'emerald_lagoon':
@@ -656,24 +680,11 @@ export function getMapDefinition(mapId: MapId, seed?: number): MapDefinition {
   }
 }
 
-export const ALL_MAP_IDS: MapId[] = [
-  'emerald_lagoon',
-  'sunken_ruins',
-  'monster_rapids',
-  'storm_reach',
-  'magma_caldera',
-  'frostbite_fjord',
-  'poolrooms',
-  'procedural',
-];
+/** The maps players can pick: the modelled Coco Atoll and the Poolrooms. The older generated lakes stay in
+ * getMapDefinition (old rooms and tests still resolve them) but are no longer offered. */
+export const ALL_MAP_IDS: MapId[] = ['coco_atoll', 'poolrooms'];
 
 export const MAP_SUMMARIES: Array<{ id: MapId; name: string; difficulty: string; description: string }> = [
-  { id: 'emerald_lagoon', name: 'Emerald Lagoon', difficulty: 'Challenging', description: 'A wide sunlit lagoon of mossy stones, rafts and tide stones. Pick your route.' },
-  { id: 'sunken_ruins', name: 'Sunken Ruins', difficulty: 'Expert', description: 'Narrow pillars, crumbling flagstones and vanishing tide stones.' },
-  { id: 'monster_rapids', name: 'Monster Rapids', difficulty: 'Brutal', description: 'Racing ferries, tiny footholds and leviathans that strike constantly.' },
-  { id: 'storm_reach', name: 'Storm Reach', difficulty: 'Expert', description: 'Gale-force gusts shove you sideways. Brace when the wind warning flashes.' },
-  { id: 'magma_caldera', name: 'Magma Caldera', difficulty: 'Brutal', description: 'Erupting vents launch you into the air over a lake of lava.' },
-  { id: 'frostbite_fjord', name: 'Frostbite Fjord', difficulty: 'Expert', description: 'Zero-grip ice floes and thin ice that cracks beneath you.' },
+  { id: 'coco_atoll', name: 'Coco Atoll', difficulty: 'Challenging', description: 'A jungle-walled lagoon of islets, rafts and crumbling sandstone under a volcano.' },
   { id: 'poolrooms', name: 'The Poolrooms', difficulty: 'Nightmare', description: 'A flooded backroom of wet tile and flickering lights. Something swims below.' },
-  { id: 'procedural', name: 'Wild Archipelago', difficulty: 'Random', description: 'A freshly generated, punishing archipelago every match.' },
 ];

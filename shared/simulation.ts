@@ -85,6 +85,8 @@ export const SERPENT_PROVOKE_RANGE_UP = 45;
 // The Tall Men: wading giants. Fall in the water and they come for you; only land is safe.
 /** true = tall men only (no anglerfish / serpent) and players swim instead of being bitten */
 export const TALLMEN_RULES = true;
+/** The tall men themselves: kept in the code but switched off (only the grinners hunt the lake) */
+export const TALLMEN_ACTIVE = false;
 export const TALLMAN_HEIGHT = 14;
 /** Share of his height under the water (0.27 = knee deep, 0.45 = waist deep) */
 export const TALLMAN_SUBMERGE = 0.45;
@@ -107,6 +109,38 @@ export const TALLMAN_GRAB_TIME = 0.7;
 /** Lift to the mouth, rear back, bite, chew (the client times the bite at 68% of this) */
 export const TALLMAN_HOLD_TIME = 2.6;
 export const TALLMAN_STARE_TIME = 3;
+
+// The Grinners: two gaunt three-eyed giants with huge heads living in the lake. Each squats on the
+// lake floor near a player with the water up to its nose, barely moving; the moment anyone touches
+// the water it springs up (waist deep) and is on them in a second or two.
+export const GRINNER_COUNT = 2;
+/** Game units per metre of the Blender model (its body is as tall as a tall man; the oversized head adds more) */
+export const GRINNER_SCALE = TALLMAN_HEIGHT / 2.2;
+/** Height to the top of the (oversized) head: the model is 2.52 m */
+export const GRINNER_HEIGHT = GRINNER_SCALE * 2.52;
+/** Its feet stay on the lake floor: standing, the water reaches its waist (hips at 0.95 m on the model) */
+export const GRINNER_FLOOR_Y = -GRINNER_SCALE * 0.95;
+/** Seconds to spring up out of the squat (and to squat back down) */
+export const GRINNER_RISE_TIME = 0.3;
+/** How close (min..max) it keeps to the player it shadows */
+export const GRINNER_FOLLOW_DIST: [number, number] = [14, 24];
+/** Squatting, it barely moves: a slow creep after its player */
+export const GRINNER_LURK_SPEED = 1.2;
+export const GRINNER_LURK_ACCEL = 2;
+/** Rush at a swimmer, at once: ~15x a swimming player */
+export const GRINNER_RUSH_SPEED = 40;
+export const GRINNER_RUSH_ACCEL = 40;
+export const GRINNER_TURN = 3;
+export const GRINNER_RUSH_TURN = 14;
+/** A swimmer this close gets grabbed */
+export const GRINNER_REACH = 4.2;
+/** Grab clip: 12 frames */
+export const GRINNER_GRAB_TIME = 0.5;
+/** Eat clip: 60 frames (hands to the mouth, three bites, swallow) */
+export const GRINNER_HOLD_TIME = 2.5;
+export const GRINNER_STARE_TIME = 1.4;
+/** Re-pick which player it shadows this often (seconds) */
+export const GRINNER_FOLLOW_SWAP = 14;
 /** Swimming: feet this far under the surface, slow strokes, and a kick to climb out */
 export const SWIM_Y = -0.95;
 export const SWIM_SPEED = 2.6;
@@ -139,6 +173,7 @@ export const WHIRL_DROWN_R = 1.3;
 /** How hard a current takes hold of swimmers (airborne players get less) */
 export const CURRENT_GRIP = 1.6;
 export const BOUNTY_TALLMAN = 25;
+export const BOUNTY_GRINNER = 40;
 export const BOUNTY_MONSTER = 10;
 export const HUNT_HEAL = 35;
 /** After a successful hunt the harpoon recharges HUNT_BUFF_RATE x faster for HUNT_BUFF s */
@@ -375,9 +410,44 @@ export function createInitialSimulation(
   };
 }
 
-/** 3 tall men on small lakes, 4 on big ones. */
+/** 1 tall man on small lakes, 2 on big ones (the grinners do the rest). */
 export function tallManCount(map: MapDefinition): number {
-  return clamp(Math.round((map.lakeWidth * map.courseLength) / 10000), 3, 4);
+  return clamp(Math.round((map.lakeWidth * map.courseLength) / 10000) - 2, 1, 2);
+}
+
+/** Two grinners in every lake, spread along it, lurking. */
+function createGrinners(map: MapDefinition): MonsterState[] {
+  const rng = new SeededRng(map.seed + 727);
+  const out: MonsterState[] = [];
+  for (let i = 0; i < GRINNER_COUNT; i++) {
+    const x = (i % 2 === 0 ? 1 : -1) * map.lakeWidth * rng.range(0.1, 0.3);
+    const z = map.courseLength * (0.15 + 0.2 * i);
+    out.push({
+      id: `grinner-${i}`,
+      kind: 'grinner',
+      homeX: x,
+      homeZ: z,
+      x,
+      y: GRINNER_FLOOR_Y,
+      z,
+      yaw: rng.range(0, Math.PI * 2),
+      patrolRadiusX: 0,
+      patrolRadiusZ: 0,
+      patrolSpeed: 0,
+      patrolPhase: rng.range(0, 100),
+      mode: 'lurking',
+      targetPlayerId: null,
+      actionTimer: 0,
+      jawOpen: 0,
+      strikeX: x,
+      strikeY: 0,
+      strikeZ: z,
+      strikeWindup: 0,
+      strikeCooldown: 0,
+      rise: 0,
+    });
+  }
+  return out;
 }
 
 function createTallMen(map: MapDefinition): MonsterState[] {
@@ -415,7 +485,7 @@ function createTallMen(map: MapDefinition): MonsterState[] {
 }
 
 function createMonstersForMap(map: MapDefinition): MonsterState[] {
-  if (TALLMEN_RULES) return createTallMen(map);
+  if (TALLMEN_RULES) return [...(TALLMEN_ACTIVE ? createTallMen(map) : []), ...createGrinners(map)];
   const rng = new SeededRng(map.seed + 99);
   const monsters: MonsterState[] = [];
   const count = map.monsterCount;
@@ -1582,7 +1652,7 @@ function processHarpoons(state: SimulationState, inputsByPlayerId: Map<string, P
     let bestScore = Infinity;
     for (const m of state.monsters) {
       if (m.kind === 'serpent' || m.mode === 'stunned') continue;
-      if (m.kind === 'tallman' && (m.mode === 'grabbing' || m.mode === 'devouring')) continue;
+      if ((m.kind === 'tallman' || m.kind === 'grinner') && (m.mode === 'grabbing' || m.mode === 'devouring')) continue;
       const dx = m.x - thrower.x;
       const dz = m.z - thrower.z;
       const d = Math.hypot(dx, dz);
@@ -1603,7 +1673,7 @@ function processHarpoons(state: SimulationState, inputsByPlayerId: Map<string, P
       target.targetPlayerId = null;
       target.jawOpen = 0.6;
       // Bounty: points, a patch-up, and a hunter's rhythm (faster harpoon) for a while
-      const points = target.kind === 'tallman' ? BOUNTY_TALLMAN : BOUNTY_MONSTER;
+      const points = target.kind === 'tallman' ? BOUNTY_TALLMAN : target.kind === 'grinner' ? BOUNTY_GRINNER : BOUNTY_MONSTER;
       thrower.bounty += points;
       thrower.health = Math.min(PLAYER_MAX_HEALTH, thrower.health + HUNT_HEAL);
       thrower.huntBuff = HUNT_BUFF;
@@ -1617,7 +1687,13 @@ function processHarpoons(state: SimulationState, inputsByPlayerId: Map<string, P
       y: thrower.y + 1.35,
       z: thrower.z + fwdZ * 0.4,
       tx: target ? target.x : thrower.x + fwdX * HARPOON_RANGE,
-      ty: target ? (target.kind === 'tallman' ? TALLMAN_HEIGHT * 0.45 : Math.max(-0.2, target.y + 0.2)) : 0,
+      ty: target
+        ? target.kind === 'tallman'
+          ? TALLMAN_HEIGHT * 0.45
+          : target.kind === 'grinner'
+            ? THREE_LERP(0.6, target.y + GRINNER_SCALE * 2.2, target.rise ?? 0)
+            : Math.max(-0.2, target.y + 0.2)
+        : 0,
       tz: target ? target.z : thrower.z + fwdZ * HARPOON_RANGE,
     });
 
@@ -1718,6 +1794,10 @@ function updateMonsters(state: SimulationState, dt: number): void {
     }
     if (m.kind === 'tallman') {
       updateTallMan(state, m, dt, canStrike);
+      continue;
+    }
+    if (m.kind === 'grinner') {
+      updateGrinner(state, m, dt, canStrike);
       continue;
     }
     if (m.mode === 'stunned') {
@@ -2350,6 +2430,235 @@ function updateTallMan(state: SimulationState, m: MonsterState, dt: number, canA
   }
 
   // Stay in the lake
+  const halfW = state.map.lakeWidth * 0.5 - 4;
+  m.x = clamp(m.x, -halfW, halfW);
+  m.z = clamp(m.z, 4, state.map.courseLength - 4);
+}
+
+// --- Grinners -------------------------------------------------------------------
+
+function overSlab(state: SimulationState, x: number, z: number, margin: number): boolean {
+  for (let i = 0; i < state.slabs.length; i++) {
+    const rt = state.slabs[i];
+    if (rt.sinkPhase === 'sunk' || rt.y <= 0.08) continue;
+    const def = state.map.slabs[i];
+    if (Math.abs(x - rt.x) <= def.width * 0.5 + margin && Math.abs(z - rt.z) <= def.depth * 0.5 + margin) return true;
+  }
+  return false;
+}
+
+/** Which living player this grinner shadows: a different one from the other grinner when it can. */
+function pickGrinnerQuarry(state: SimulationState, m: MonsterState): PlayerState | null {
+  const alive = state.players.filter((p) => p.status === 'alive');
+  if (alive.length === 0) return null;
+  const taken = new Set(
+    state.monsters.filter((o) => o !== m && o.kind === 'grinner' && o.mode === 'lurking' && o.targetPlayerId).map((o) => o.targetPlayerId)
+  );
+  const free = alive.filter((p) => !taken.has(p.id));
+  const pool = free.length > 0 ? free : alive;
+  return pool[Math.floor(hash01(state.tick * 0.0071 + m.patrolPhase * 3.7) * pool.length) % pool.length];
+}
+
+/** A spot in open water near its quarry, on the side of the lake still ahead of them. */
+function pickGrinnerSpot(state: SimulationState, m: MonsterState, p: PlayerState): void {
+  const halfW = state.map.lakeWidth * 0.5 - 2;
+  const z0 = 4;
+  const z1 = state.map.courseLength - 4;
+  for (let i = 0; i < 8; i++) {
+    const salt = state.tick * 0.0191 + m.patrolPhase * 5.13 + i * 2.71;
+    const a = hash01(salt) * Math.PI * 2;
+    const r = GRINNER_FOLLOW_DIST[0] + hash01(salt + 7.7) * (GRINNER_FOLLOW_DIST[1] - GRINNER_FOLLOW_DIST[0]);
+    const x = clamp(p.x + Math.cos(a) * r, -halfW, halfW);
+    const z = clamp(p.z + Math.sin(a) * r * 0.8 + 2, z0, z1);
+    m.homeX = x;
+    m.homeZ = z;
+    if (!overSlab(state, x, z, 3)) return;
+  }
+}
+
+/** Same stepping as the tall men, with the grinner's own (much quicker) acceleration. */
+function stepGrinner(m: MonsterState, tx: number, tz: number, maxSpeed: number, accel: number, turn: number, dt: number): number {
+  const dx = tx - m.x;
+  const dz = tz - m.z;
+  const d = Math.hypot(dx, dz);
+  if (d > 0.05) {
+    let off = Math.atan2(dx, dz) - m.yaw;
+    while (off > Math.PI) off -= Math.PI * 2;
+    while (off < -Math.PI) off += Math.PI * 2;
+    const step = turn * dt;
+    m.yaw += Math.max(-step, Math.min(step, off));
+  }
+  const target = d > 1 ? maxSpeed * Math.min(1, d / 8) : 0;
+  m.patrolSpeed += (target - m.patrolSpeed) * Math.min(1, accel * dt);
+  if (d > 0.01) {
+    const mv = Math.min(d, m.patrolSpeed * dt);
+    m.x += (dx / d) * mv;
+    m.z += (dz / d) * mv;
+  }
+  return d;
+}
+
+function grinnerGrab(state: SimulationState, m: MonsterState, prey: PlayerState): void {
+  m.mode = 'grabbing';
+  m.actionTimer = GRINNER_GRAB_TIME;
+  m.targetPlayerId = prey.id;
+  m.strikeX = prey.x;
+  m.strikeY = prey.y;
+  m.strikeZ = prey.z;
+  m.yaw = Math.atan2(prey.x - m.x, prey.z - m.z);
+  m.patrolSpeed = 0;
+
+  prey.status = 'catching';
+  prey.swimming = false;
+  prey.catchTimer = GRINNER_GRAB_TIME + GRINNER_HOLD_TIME;
+  prey.health = 0;
+  prey.grounded = false;
+  prey.standingSlabId = null;
+  prey.vx = 0;
+  prey.vy = 0;
+  prey.vz = 0;
+  prey.deaths += 1;
+  state.events.push({ type: 'grinner_grab', monsterId: m.id, playerId: prey.id, x: prey.x, y: 0, z: prey.z });
+}
+
+/**
+ * A grinner. Squats on the lake floor with only its head out, waddling after the player it has chosen.
+ * Whoever touches the water, it stands up (waist deep) and runs them down; on land you are
+ * safe, and once its prey gets out it stares a moment and sinks back down.
+ * MonsterState.rise: 0 = squatting with the water at its neck, 1 = standing, waist deep.
+ */
+function updateGrinner(state: SimulationState, m: MonsterState, dt: number, canAct: boolean): void {
+  const riseRate = dt / GRINNER_RISE_TIME;
+  const standing = m.mode === 'hunting' || m.mode === 'grabbing' || m.mode === 'devouring' || m.mode === 'staring';
+  m.rise = clamp((m.rise ?? 0) + (standing ? riseRate : -riseRate), 0, 1);
+  m.y = GRINNER_FLOOR_Y;
+
+  // Anyone in the water: up and after them (it keeps its prey unless someone is much closer)
+  if (canAct && (m.mode === 'lurking' || m.mode === 'staring' || m.mode === 'sinking' || m.mode === 'hunting')) {
+    const swimmer = nearestSwimmer(state, m);
+    if (swimmer && !(m.mode === 'hunting' && swimmer.id === m.targetPlayerId)) {
+      const cur = m.mode === 'hunting' && m.targetPlayerId ? state.players.find((p) => p.id === m.targetPlayerId) : undefined;
+      const keep =
+        !!cur && cur.status === 'alive' && !!cur.swimming &&
+        Math.hypot(cur.x - m.x, cur.z - m.z) < Math.hypot(swimmer.x - m.x, swimmer.z - m.z) + 4;
+      if (!keep) {
+        state.events.push({ type: 'grinner_hunt', monsterId: m.id, playerId: swimmer.id, x: m.x, y: 0, z: m.z });
+        m.mode = 'hunting';
+        m.targetPlayerId = swimmer.id;
+      }
+    }
+  }
+
+  const prey = m.targetPlayerId ? state.players.find((p) => p.id === m.targetPlayerId) ?? null : null;
+
+  switch (m.mode) {
+    case 'hunting': {
+      if (!prey || prey.status !== 'alive' || !prey.swimming || !canAct) {
+        m.mode = 'staring';
+        m.actionTimer = GRINNER_STARE_TIME;
+        if (prey) {
+          m.strikeX = prey.x;
+          m.strikeZ = prey.z;
+        }
+        break;
+      }
+      m.strikeX = prey.x;
+      m.strikeZ = prey.z;
+      // Springs up out of the squat already running: full speed at once
+      const d = stepGrinner(m, prey.x, prey.z, GRINNER_RUSH_SPEED, GRINNER_RUSH_ACCEL, GRINNER_RUSH_TURN, dt);
+      if (d <= GRINNER_REACH) grinnerGrab(state, m, prey);
+      break;
+    }
+    case 'grabbing': {
+      m.actionTimer -= dt;
+      m.patrolSpeed = 0;
+      const k = 1 - Math.max(0, m.actionTimer) / GRINNER_GRAB_TIME;
+      if (prey && prey.status === 'catching') holdPrey(prey, m.strikeX, SWIM_Y + k * 0.4, m.strikeZ);
+      if (m.actionTimer <= 0) {
+        m.mode = 'devouring';
+        m.actionTimer = GRINNER_HOLD_TIME;
+      }
+      break;
+    }
+    case 'devouring': {
+      m.actionTimer -= dt;
+      const k = 1 - Math.max(0, m.actionTimer) / GRINNER_HOLD_TIME;
+      const e = k * k * (3 - 2 * k);
+      // Pulled in to its chest, then up to the mouth
+      const reach = THREE_LERP(Math.hypot(m.strikeX - m.x, m.strikeZ - m.z), GRINNER_HEIGHT * 0.08, e);
+      const hx = m.x + Math.sin(m.yaw) * reach;
+      const hz = m.z + Math.cos(m.yaw) * reach;
+      // Up to its mouth (~86% of its height, standing on the lake floor)
+      const hy = THREE_LERP(SWIM_Y + 0.4, m.y + GRINNER_SCALE * 1.99, Math.min(1, e * 1.6));
+      if (prey && prey.status === 'catching') holdPrey(prey, hx, hy, hz);
+      if (m.actionTimer <= 0) {
+        state.events.push({ type: 'grinner_kill', monsterId: m.id, playerId: prey?.id, x: hx, y: hy, z: hz });
+        m.mode = 'staring';
+        m.actionTimer = GRINNER_STARE_TIME;
+        m.targetPlayerId = null;
+      }
+      break;
+    }
+    case 'staring': {
+      m.actionTimer -= dt;
+      m.patrolSpeed = Math.max(0, m.patrolSpeed - dt * 12);
+      turnToward(m, Math.atan2(m.strikeX - m.x, m.strikeZ - m.z), dt * 4);
+      if (m.actionTimer <= 0) {
+        m.mode = 'sinking';
+        m.targetPlayerId = null;
+      }
+      break;
+    }
+    case 'stunned': {
+      // Harpooned: knocked back under, thrashing, for a while
+      m.actionTimer -= dt;
+      m.patrolSpeed = Math.max(0, m.patrolSpeed - dt * 10);
+      if (m.actionTimer <= 0) {
+        m.mode = 'lurking';
+        m.targetPlayerId = null;
+        m.actionTimer = 0;
+      }
+      break;
+    }
+    default: {
+      // 'sinking' turns into 'lurking' once only the face is left above the water
+      if (m.mode === 'sinking') {
+        m.patrolSpeed = Math.max(0, m.patrolSpeed - dt * 12);
+        if (m.rise > 0) break;
+      }
+      m.mode = 'lurking';
+      let quarry = m.targetPlayerId ? state.players.find((p) => p.id === m.targetPlayerId) ?? null : null;
+      m.strikeCooldown -= dt;
+      if (!quarry || quarry.status !== 'alive' || m.strikeCooldown <= 0) {
+        quarry = pickGrinnerQuarry(state, m);
+        m.targetPlayerId = quarry?.id ?? null;
+        m.strikeCooldown = GRINNER_FOLLOW_SWAP * (0.7 + 0.6 * hash01(state.tick * 0.013 + m.patrolPhase));
+        m.actionTimer = 0;
+      }
+      if (!quarry) {
+        m.patrolSpeed = Math.max(0, m.patrolSpeed - dt * 4);
+        break;
+      }
+      // Pick a new spot when its quarry has moved off, or now and then
+      m.actionTimer -= dt;
+      const spotToQuarry = Math.hypot(m.homeX - quarry.x, m.homeZ - quarry.z);
+      if (m.actionTimer <= 0 || spotToQuarry > GRINNER_FOLLOW_DIST[1] + 8 || spotToQuarry < GRINNER_FOLLOW_DIST[0] - 6) {
+        pickGrinnerSpot(state, m, quarry);
+        m.actionTimer = 3 + hash01(state.tick * 0.029 + m.patrolPhase) * 3;
+      }
+      const d = Math.hypot(m.homeX - m.x, m.homeZ - m.z);
+      // A slow creep toward its spot (it never hurries until someone is in the water); always watching them
+      if (d > 1.2) {
+        stepGrinner(m, m.homeX, m.homeZ, GRINNER_LURK_SPEED, GRINNER_LURK_ACCEL, GRINNER_TURN, dt);
+      } else {
+        m.patrolSpeed = Math.max(0, m.patrolSpeed - dt * 6);
+        turnToward(m, Math.atan2(quarry.x - m.x, quarry.z - m.z), dt * 3);
+      }
+      break;
+    }
+  }
+
+  // It never leaves the water
   const halfW = state.map.lakeWidth * 0.5 - 4;
   m.x = clamp(m.x, -halfW, halfW);
   m.z = clamp(m.z, 4, state.map.courseLength - 4);

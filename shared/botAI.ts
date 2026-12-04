@@ -112,7 +112,7 @@ export class BotController {
     // Hunted by a tall man: put a harpoon in him (bounty, heal, and he stops for a while)
     if (bot.harpoonCooldown <= 0 && bot.stunTimer <= 0) {
       for (const m of state.monsters) {
-        if (m.kind !== 'tallman' || m.targetPlayerId !== bot.id || (m.mode !== 'hunting' && m.mode !== 'grabbing')) continue;
+        if ((m.kind !== 'tallman' && m.kind !== 'grinner') || m.targetPlayerId !== bot.id || (m.mode !== 'hunting' && m.mode !== 'grabbing')) continue;
         if (Math.hypot(m.x - bot.x, m.z - bot.z) > HARPOON_RANGE * 0.9) continue;
         if (Math.random() < skill.harpoon) {
           return { seq: mem.seq, moveX: 0, moveZ: 0, yaw: Math.atan2(m.x - bot.x, m.z - bot.z), jump: false, sprint: false, shove: false, harpoon: true };

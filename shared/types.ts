@@ -1,6 +1,7 @@
 export type GameMode = 'race_survival' | 'respawn_rush' | 'last_survivor' | 'coop';
 
 export type MapId =
+  | 'coco_atoll'
   | 'emerald_lagoon'
   | 'sunken_ruins'
   | 'monster_rapids'
@@ -11,7 +12,7 @@ export type MapId =
   | 'procedural';
 
 /** Visual + atmosphere preset the client renders a map with. */
-export type MapTheme = 'tropical' | 'ruins' | 'rapids' | 'storm' | 'volcanic' | 'frozen' | 'poolrooms';
+export type MapTheme = 'tropical' | 'ruins' | 'rapids' | 'storm' | 'volcanic' | 'frozen' | 'poolrooms' | 'atoll';
 
 export type SlabStyle =
   | 'stone'
@@ -183,8 +184,12 @@ export interface MonsterState {
   patrolRadiusZ: number;
   patrolSpeed: number;
   patrolPhase: number;
-  /** 'angler' (default) = the regular lake monsters; 'serpent' = the Deep One; 'tallman' = the wading giants */
-  kind?: 'angler' | 'serpent' | 'tallman';
+  /**
+   * 'angler' (default) = the regular lake monsters; 'serpent' = the Deep One; 'tallman' = the wading
+   * giants; 'grinner' = the three-eyed lurkers (modes: lurking, hunting, grabbing, devouring, staring,
+   * sinking, stunned; `rise` 0 = squatting, head out of the water, 1 = standing waist deep)
+   */
+  kind?: 'angler' | 'serpent' | 'tallman' | 'grinner';
   mode:
     | 'patrol'
     | 'surging'
@@ -319,6 +324,12 @@ export type SimEventType =
   | 'tallman_grab'
   /** ...and finished them */
   | 'tallman_kill'
+  /** A grinner stood up out of the water and is rushing playerId */
+  | 'grinner_hunt'
+  /** A grinner caught playerId */
+  | 'grinner_grab'
+  /** ...and ate them */
+  | 'grinner_kill'
   /** playerId picked up relic `dir` (index) */
   | 'relic'
   /** playerId has enough relics: their finish gate is open */

@@ -191,7 +191,7 @@ export class RoomChannel {
         clientId: key,
         userId: clip(p.userId, 64) || null,
         name: clip(p.name, 16) || 'Explorer',
-        color: HEX.test(String(p.color)) ? String(p.color) : '#38bdf8',
+        color: HEX.test(String(p.color)) ? String(p.color) : '#678dc9',
         isHost: p.host === true,
         at: Number(p.at) || 0,
         meta: p.meta,

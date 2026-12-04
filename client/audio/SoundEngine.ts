@@ -43,6 +43,7 @@ type SfxName = keyof typeof SFX;
 /** Ambient beds per theme: [file, volume] layers */
 const AMBIENCE: Record<MapTheme, Array<[string, number]>> = {
   tropical: [['amb-water', 0.22]],
+  atoll: [['amb-water', 0.24]],
   ruins: [['amb-water', 0.2]],
   rapids: [['amb-water', 0.32]],
   storm: [

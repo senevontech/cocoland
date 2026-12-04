@@ -48,7 +48,7 @@ import { GameEngine } from './GameEngine';
 import { InputCollector } from './InputCollector';
 import type { SessionCallbacks } from './LocalSession';
 
-const BOT_COLORS = ['#ef4444', '#f97316', '#eab308', '#10b981', '#06b6d4', '#8b5cf6', '#ec4899'];
+const BOT_COLORS = ['#6ab089', '#a18867', '#995084', '#ada3aa', '#c27f62', '#c2a65e', '#5e9ea0'];
 const BOT_NAMES = ['CocoBot', 'LagoonRex', 'DriftKing', 'ReefHopper', 'TideRunner', 'PalmDash', 'SnapDodge'];
 const ROTATION_MODES: GameMode[] = ['race_survival', 'respawn_rush', 'last_survivor'];
 const ROTATION_MAPS: MapId[] = MAP_SUMMARIES.map((m) => m.id);
@@ -85,7 +85,7 @@ interface RoomSettings {
 export class OnlineSession {
   private room: RoomChannel | null = null;
   private mm: Matchmaker | null = null;
-  private me: RoomMe = { userId: null, name: 'Explorer', color: '#38bdf8' };
+  private me: RoomMe = { userId: null, name: 'Explorer', color: '#678dc9' };
   private lobby: LobbyState | null = null;
   private inMatch = false;
   /** A match has been played in the current room (its queue screen is over) */

@@ -5,6 +5,7 @@ import { clone as cloneSkinned } from 'three/examples/jsm/utils/SkeletonUtils.js
 import { TextureFactory } from './TextureFactory';
 import { MonsterAssets, type MonsterTemplate } from './MonsterAssets';
 import { TallManRenderer } from './TallManRenderer';
+import { GrinnerRenderer } from './GrinnerRenderer';
 import { SerpentRenderer } from './SerpentRenderer';
 
 interface MonsterRig {
@@ -282,11 +283,13 @@ export class MonsterSystem {
 
   private serpent: SerpentRenderer | null = null;
   private readonly tallMen = new Map<string, TallManRenderer>();
+  private readonly grinners = new Map<string, GrinnerRenderer>();
 
   constructor(initialMonsters: MonsterState[]) {
     for (const m of initialMonsters) {
       if (m.kind === 'serpent') this.ensureSerpent();
       else if (m.kind === 'tallman') this.ensureTallMan(m.id);
+      else if (m.kind === 'grinner') this.ensureGrinner(m.id);
       else this.addRig(m);
     }
     // Swap procedural stand-ins for the real model as soon as it has loaded
@@ -314,9 +317,19 @@ export class MonsterSystem {
     return this.serpent;
   }
 
-  /** The renderer for a tall man, if one exists. */
-  public getTallMan(id: string): TallManRenderer | undefined {
-    return this.tallMen.get(id);
+  /** The renderer for a tall man or a grinner (anything that catches and eats players), if one exists. */
+  public getTallMan(id: string): TallManRenderer | GrinnerRenderer | undefined {
+    return this.tallMen.get(id) ?? this.grinners.get(id);
+  }
+
+  private ensureGrinner(id: string): GrinnerRenderer {
+    let g = this.grinners.get(id);
+    if (!g) {
+      g = new GrinnerRenderer();
+      this.grinners.set(id, g);
+      this.root.add(g.root);
+    }
+    return g;
   }
 
   private ensureTallMan(id: string): TallManRenderer {
@@ -487,6 +500,10 @@ export class MonsterSystem {
         this.ensureTallMan(m.id).sync(m, dt, camera);
         continue;
       }
+      if (m.kind === 'grinner') {
+        this.ensureGrinner(m.id).sync(m, dt, camera);
+        continue;
+      }
       const rig = this.rigs.get(m.id) ?? this.addRig(m);
 
       const visible = !camera || (m.x - camera.x) ** 2 + (m.z - camera.z) ** 2 < MONSTER_DRAW_RANGE * MONSTER_DRAW_RANGE;
@@ -563,6 +580,8 @@ export class MonsterSystem {
     this.serpent?.dispose();
     for (const t of this.tallMen.values()) t.dispose();
     this.tallMen.clear();
+    for (const g of this.grinners.values()) g.dispose();
+    this.grinners.clear();
     this.serpent = null;
     this.kit.dispose();
   }

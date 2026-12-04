@@ -19,7 +19,7 @@ import type {
 import { GameEngine } from './GameEngine';
 import { InputCollector } from './InputCollector';
 
-const BOT_COLORS = ['#ef4444', '#f97316', '#eab308', '#10b981', '#06b6d4', '#8b5cf6', '#ec4899'];
+const BOT_COLORS = ['#6ab089', '#a18867', '#995084', '#ada3aa', '#c27f62', '#c2a65e', '#5e9ea0'];
 const BOT_NAMES = ['CocoBot', 'LagoonRex', 'DriftKing', 'ReefHopper', 'TideRunner', 'PalmDash', 'SnapDodge'];
 
 export interface LocalMatchOptions {
@@ -67,7 +67,7 @@ export class LocalSession {
       {
         id: this.localId,
         name: opts.playerName || 'Explorer',
-        color: opts.playerColor || '#38bdf8',
+        color: opts.playerColor || '#678dc9',
         isBot: false,
       },
     ];

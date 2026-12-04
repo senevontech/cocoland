@@ -5,12 +5,18 @@ import {
   createInitialSimulation,
   FIXED_DT,
   getSerpent,
+  GRINNER_COUNT,
+  GRINNER_GRAB_TIME,
+  GRINNER_HOLD_TIME,
+  GRINNER_LURK_SPEED,
+  GRINNER_FLOOR_Y,
   MONSTER_DAMAGE,
   PLAYER_MAX_HEALTH,
   stepSimulation,
   SWIM_SPEED,
   TALLMAN_GRAB_TIME,
   TALLMAN_HOLD_TIME,
+  TALLMEN_ACTIVE,
   TALLMEN_RULES,
   tallManCount,
 } from '../shared/simulation.js';
@@ -390,8 +396,15 @@ describe('Map hazards', () => {
 });
 
 describe('Tall men', () => {
+  /** The grinners would get to a swimmer first: these tests are about the tall men alone */
+  const withoutGrinners = <T extends { monsters: { kind?: string }[] }>(sim: T): T => {
+    sim.monsters = sim.monsters.filter((m) => m.kind !== 'grinner');
+    return sim;
+  };
   const solo = (mode: 'race_survival' | 'respawn_rush' = 'race_survival') =>
-    createInitialSimulation(getMapDefinition('emerald_lagoon'), mode, [{ id: 'p1', name: 'Alice', color: '#38bdf8', isBot: false }], true);
+    withoutGrinners(
+      createInitialSimulation(getMapDefinition('emerald_lagoon'), mode, [{ id: 'p1', name: 'Alice', color: '#38bdf8', isBot: false }], true)
+    );
 
   /** Open water well away from any slab, near the given tall man. */
   function openWaterNear(sim: ReturnType<typeof solo>, mx: number, mz: number, dist: number): { x: number; z: number } {
@@ -404,12 +417,15 @@ describe('Tall men', () => {
     throw new Error('no open water found');
   }
 
-  it.runIf(TALLMEN_RULES)('only tall men are in the lake, 3-4 depending on size', () => {
-    const sim = solo();
-    expect(sim.monsters.every((m) => m.kind === 'tallman')).toBe(true);
-    expect(sim.monsters.length).toBe(tallManCount(sim.map));
-    expect(sim.monsters.length).toBeGreaterThanOrEqual(3);
-    expect(sim.monsters.length).toBeLessThanOrEqual(4);
+  it.runIf(TALLMEN_RULES)('2 grinners in every lake; the tall men only when switched on (1-2)', () => {
+    const sim = createInitialSimulation(getMapDefinition('emerald_lagoon'), 'race_survival', [{ id: 'p1', name: 'A', color: '#38bdf8', isBot: false }], true);
+    const tall = sim.monsters.filter((m) => m.kind === 'tallman');
+    const grin = sim.monsters.filter((m) => m.kind === 'grinner');
+    expect(tall.length).toBe(TALLMEN_ACTIVE ? tallManCount(sim.map) : 0);
+    expect(tallManCount(sim.map)).toBeGreaterThanOrEqual(1);
+    expect(tallManCount(sim.map)).toBeLessThanOrEqual(2);
+    expect(grin.length).toBe(GRINNER_COUNT);
+    expect(tall.length + grin.length).toBe(sim.monsters.length);
   });
 
   it.runIf(TALLMEN_RULES)('falling in the water means swimming, not damage', () => {
@@ -433,7 +449,7 @@ describe('Tall men', () => {
     expect(p1.y).toBeLessThan(0);
   });
 
-  it.runIf(TALLMEN_RULES)('a tall man rushes a swimmer, grabs them and kills them', () => {
+  it.runIf(TALLMEN_RULES && TALLMEN_ACTIVE)('a tall man rushes a swimmer, grabs them and kills them', () => {
     const sim = solo();
     const tm = sim.monsters[0];
     for (const m of sim.monsters.slice(1)) m.x = 900;
@@ -462,7 +478,7 @@ describe('Tall men', () => {
     expect(p1.y).toBeGreaterThan(5);
   });
 
-  it.runIf(TALLMEN_RULES)('climbing back onto land makes you safe: the tall man gives up', () => {
+  it.runIf(TALLMEN_RULES && TALLMEN_ACTIVE)('climbing back onto land makes you safe: the tall man gives up', () => {
     const sim = solo();
     const tm = sim.monsters[0];
     for (const m of sim.monsters.slice(1)) m.x = 900;
@@ -516,6 +532,7 @@ describe('Tall men', () => {
       [{ id: 'bot-1', name: 'B', color: '#10b981', isBot: true, botDifficulty: 'hard' }],
       true
     );
+    withoutGrinners(sim);
     for (const m of sim.monsters) m.x = 900;
     const bot = sim.players[0];
     const slab = sim.map.slabs.filter((d) => (d.type === 'solid' || d.type === 'checkpoint') && !d.moveAxis && d.style !== 'vent').sort((a, b) => b.width * b.depth - a.width * a.depth)[0];
@@ -638,5 +655,117 @@ describe('Relics, gate, leviathan, tide', () => {
     expect(low.tideHit).toBe(s.index);
     expect(Math.abs(low.vx)).toBeGreaterThan(5);
     expect(high.tideHit).toBe(-1);
+  });
+});
+
+describe('Grinners', () => {
+  const setup = () => {
+    const sim = createInitialSimulation(
+      getMapDefinition('emerald_lagoon'),
+      'race_survival',
+      [{ id: 'p1', name: 'Alice', color: '#38bdf8', isBot: false }],
+      true
+    );
+    // Only the grinners: the tall men are tested on their own
+    sim.monsters = sim.monsters.filter((m) => m.kind === 'grinner');
+    return sim;
+  };
+  const bigSlab = (sim: ReturnType<typeof setup>) =>
+    sim.map.slabs
+      .filter((d) => (d.type === 'solid' || d.type === 'checkpoint') && !d.moveAxis && d.style !== 'vent')
+      .sort((a, b) => b.width * b.depth - a.width * a.depth)[0];
+  const standOn = (sim: ReturnType<typeof setup>, slab: ReturnType<typeof bigSlab>) => {
+    const p1 = sim.players[0];
+    const rt = sim.slabs.find((r) => r.id === slab.id)!;
+    p1.x = slab.x;
+    p1.z = slab.z;
+    p1.y = rt.y;
+    p1.vy = 0;
+    p1.grounded = true;
+    p1.standingSlabId = slab.id;
+    p1.swimming = false;
+    return p1;
+  };
+  const jumpIn = (sim: ReturnType<typeof setup>, x: number, z: number) => {
+    const p1 = sim.players[0];
+    p1.grounded = false;
+    p1.standingSlabId = null;
+    p1.x = x;
+    p1.z = z;
+    p1.y = 0.02;
+    p1.vy = -2;
+    return p1;
+  };
+
+  it.runIf(TALLMEN_RULES)('squat on the lake floor with only the head out and shadow the player', () => {
+    const sim = setup();
+    const p1 = standOn(sim, bigSlab(sim));
+    for (const g of sim.monsters) {
+      g.x = p1.x;
+      g.z = p1.z + 34;
+    }
+    stepSimulation(sim, new Map(), FIXED_DT); // (kept inside the lake)
+    const start = sim.monsters.map((g) => ({ x: g.x, z: g.z }));
+    for (let i = 0; i < 60 * 15; i++) stepSimulation(sim, new Map(), FIXED_DT);
+    expect(p1.status).toBe('alive');
+    sim.monsters.forEach((g, i) => {
+      expect(g.mode).toBe('lurking');
+      expect(g.rise).toBe(0);
+      expect(g.y).toBeCloseTo(GRINNER_FLOOR_Y, 5);
+      expect(g.targetPlayerId).toBe('p1');
+      // Creeping, never hurrying while nobody is in the water
+      expect(Math.hypot(g.x - start[i].x, g.z - start[i].z)).toBeLessThanOrEqual(GRINNER_LURK_SPEED * 15 + 0.01);
+      expect(Math.hypot(g.x - p1.x, g.z - p1.z)).toBeLessThan(Math.hypot(start[i].x - p1.x, start[i].z - p1.z));
+    });
+  });
+
+  it.runIf(TALLMEN_RULES)('touch the water and one stands up and catches you within seconds', () => {
+    const sim = setup();
+    const slab = bigSlab(sim);
+    standOn(sim, slab);
+    // One squats 20 units off, the other far away
+    sim.monsters[0].x = slab.x;
+    sim.monsters[0].z = slab.z + 20;
+    sim.monsters[1].z = slab.z + 200;
+    for (let i = 0; i < 60 * 2; i++) stepSimulation(sim, new Map(), FIXED_DT);
+    const p1 = jumpIn(sim, slab.x + slab.width / 2 + 1.5, slab.z);
+    stepSimulation(sim, new Map(), FIXED_DT);
+    expect(p1.swimming).toBe(true);
+    stepSimulation(sim, new Map(), FIXED_DT);
+    expect(sim.monsters.some((g) => g.mode === 'hunting' && g.targetPlayerId === 'p1')).toBe(true);
+    let t = 0;
+    while (p1.status === 'alive' && t < 6) {
+      // Swimming away as hard as they can
+      stepSimulation(sim, new Map([['p1', emptyInput(Math.round(t * 60) + 1, { moveX: 1, sprint: true })]]), FIXED_DT);
+      t += FIXED_DT;
+    }
+    expect(p1.status).toBe('catching');
+    expect(t).toBeLessThan(3);
+    const g = sim.monsters.find((m) => m.mode === 'grabbing' && m.targetPlayerId === 'p1')!;
+    expect(g).toBeDefined();
+    // Standing waist deep by now
+    for (let i = 0; i < 30; i++) stepSimulation(sim, new Map(), FIXED_DT);
+    expect(g.rise).toBe(1);
+    expect(g.y).toBeCloseTo(GRINNER_FLOOR_Y, 5);
+    for (let i = 0; i < Math.ceil((GRINNER_GRAB_TIME + GRINNER_HOLD_TIME) * 60) + 5; i++) stepSimulation(sim, new Map(), FIXED_DT);
+    expect(p1.status).toBe('eliminated');
+  });
+
+  it.runIf(TALLMEN_RULES)('get back on land and it stares, then sinks back to lurking', () => {
+    const sim = setup();
+    const slab = bigSlab(sim);
+    for (const g of sim.monsters) g.x = 900; // far off at the lake edge
+    const p1 = jumpIn(sim, slab.x + slab.width / 2 + 1.5, slab.z);
+    stepSimulation(sim, new Map(), FIXED_DT);
+    stepSimulation(sim, new Map(), FIXED_DT);
+    const g = sim.monsters.find((m) => m.mode === 'hunting')!;
+    expect(g).toBeDefined();
+    standOn(sim, slab);
+    for (let i = 0; i < 10; i++) stepSimulation(sim, new Map(), FIXED_DT);
+    expect(g.mode).toBe('staring');
+    for (let i = 0; i < 60 * 4; i++) stepSimulation(sim, new Map(), FIXED_DT);
+    expect(g.mode).toBe('lurking');
+    expect(g.rise).toBe(0);
+    expect(p1.status).toBe('alive');
   });
 });

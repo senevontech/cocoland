@@ -9,6 +9,8 @@ import { WaterSystem } from './WaterSystem';
 import { THEMES, type ThemeSpec } from './Themes';
 import { SoundEngine } from '../audio/SoundEngine';
 import { StaticBatcher, mergeGroupInPlace } from './StaticBatcher';
+import { IslandRenderer } from './IslandRenderer';
+import { AtollSceneryRenderer } from './AtollScenery';
 
 interface SlabMeshEntry {
   def: SlabDefinition;
@@ -232,6 +234,9 @@ export class WorldRenderer {
   private readonly batcher = new StaticBatcher();
   private readonly baseHemi: number;
   private readonly baseSun: number;
+  /** Modelled maps (theme.modelled): instanced island kit + the modelled surroundings */
+  private islands: IslandRenderer | null = null;
+  private scenery: AtollSceneryRenderer | null = null;
 
   constructor(
     scene: THREE.Scene,
@@ -265,12 +270,16 @@ export class WorldRenderer {
     this.buildLakeBed(map);
     if (th.sky === 'indoor') {
       this.buildPoolroomsInterior(map);
-    } else {
+    } else if (!th.modelled) {
       this.buildHorizonHaze();
     }
-    this.buildShores(map, mode);
-    if (th.sky !== 'indoor') this.buildPerimeter(map);
-    this.buildSlabs(map.slabs);
+    if (th.modelled) {
+      this.buildModelledWorld(map, mode, highQuality);
+    } else {
+      this.buildShores(map, mode);
+      if (th.sky !== 'indoor') this.buildPerimeter(map);
+      this.buildSlabs(map.slabs);
+    }
     this.buildAmbientMotes(highQuality);
     this.batcher.flush(this.root);
 
@@ -365,6 +374,65 @@ export class WorldRenderer {
     this.dome?.position.set(p.x, 0, p.z);
     this.haze?.position.set(p.x, 0, p.z);
     this.water.follow(p.x, p.z);
+    this.scenery?.update(camera, performance.now() * 0.001);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Modelled maps: island kit + modelled surroundings (Coco Atoll)
+  // ---------------------------------------------------------------------------
+
+  private buildModelledWorld(map: MapDefinition, mode: GameMode, highQuality: boolean): void {
+    this.startShoreGroup = new THREE.Group();
+    this.finishShoreGroup = new THREE.Group();
+    this.startShoreBaseY = 0;
+    this.root.add(this.startShoreGroup, this.finishShoreGroup);
+    if (mode === 'last_survivor') this.finishShoreGroup.position.y = -2.8;
+    else {
+      // flames for the finish gate's torch bowls (the gate itself is in the island kit)
+      const flameMat = new THREE.MeshStandardMaterial({ color: '#fde047', emissive: '#f97316', emissiveIntensity: 2.2 });
+      const flameGeo = new THREE.SphereGeometry(0.24, 8, 6);
+      for (const sx of [-5.4, 5.4]) {
+        const torch = new THREE.Mesh(flameGeo, flameMat);
+        torch.position.set(sx, map.shoreHeight + 4.5, map.courseLength - 0.6);
+        this.finishShoreGroup.add(torch);
+      }
+      this.disposables.push(flameMat, flameGeo);
+    }
+
+    this.islands = new IslandRenderer(map, mode, this.startShoreGroup, this.finishShoreGroup, highQuality);
+    this.root.add(this.islands.root);
+    this.scenery = new AtollSceneryRenderer(this.theme.fog.far, highQuality);
+    this.root.add(this.scenery.root);
+    this.buildCheckpointMarkers(map.slabs);
+  }
+
+  /** Post, beacon and flag on each checkpoint key (the island itself is instanced by IslandRenderer). */
+  private buildCheckpointMarkers(slabs: SlabDefinition[]): void {
+    const th = this.theme;
+    const postMat = new THREE.MeshStandardMaterial({ color: '#6a4c32', roughness: 0.9 });
+    const postGeo = new THREE.CylinderGeometry(0.12, 0.18, 2.35, 6);
+    const flameGeo = new THREE.OctahedronGeometry(0.28, 0);
+    const flagGeo = new THREE.PlaneGeometry(1.1, 0.55, 4, 1);
+    const flagMat = new THREE.MeshStandardMaterial({ color: th.beacon, roughness: 0.8, side: THREE.DoubleSide });
+    this.disposables.push(postGeo, flameGeo, flagGeo, flagMat);
+    for (const def of slabs) {
+      if (def.type !== 'checkpoint') continue;
+      const group = new THREE.Group();
+      group.position.set(def.x, def.y, def.z);
+      const post = new THREE.Mesh(postGeo, postMat);
+      post.position.set(def.width * 0.36, 1.1, 0);
+      post.castShadow = true;
+      const beaconMat = new THREE.MeshStandardMaterial({ color: th.beacon, emissive: th.beacon, emissiveIntensity: 1.4, roughness: 0.2 });
+      const flame = new THREE.Mesh(flameGeo, beaconMat);
+      flame.position.set(def.width * 0.36, 2.45, 0);
+      const flagMesh = new THREE.Mesh(flagGeo, flagMat);
+      flagMesh.position.set(def.width * 0.36 + 0.56, 2.05, 0);
+      group.add(post, flame, flagMesh);
+      this.root.add(group);
+      // shared post material as mainMat: checkpoints never crumble, so it is never flashed
+      this.slabEntries.set(def.id, { def, group, mainMat: postMat, beaconMat, flagMesh });
+    }
+    this.disposables.push(postMat);
   }
 
   // ---------------------------------------------------------------------------
@@ -1647,6 +1715,7 @@ export class WorldRenderer {
       }
       if (entry.flagMesh) entry.flagMesh.rotation.y = Math.sin(nowSec * 4.5 + i) * 0.18;
     }
+    this.islands?.sync(slabs, this.camX, this.camZ, cullR2, nowSec);
 
     this.updateMotes(nowSec);
     this.updateWeather(dt, nowSec);
@@ -1669,6 +1738,8 @@ export class WorldRenderer {
       e.ventCoreMat?.dispose();
       e.ventPlumeMat?.dispose();
     }
+    this.islands?.dispose();
+    this.scenery?.dispose();
     if (this.scene.background instanceof THREE.Color) this.scene.background = null;
     this.water.dispose();
     this.envRT?.dispose();

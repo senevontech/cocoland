@@ -28,6 +28,10 @@ export function bannerForEvent(ev: SimEvent, localId: string | null): [string, B
       return ['THEY SEE YOU - GET OUT!', 'danger', 1400];
     case 'tallman_grab':
       return ['THE TALL MAN HAS YOU', 'danger', 2200];
+    case 'grinner_hunt':
+      return ['IT STOOD UP - GET OUT NOW!', 'danger', 1200];
+    case 'grinner_grab':
+      return ['THE GRINNER HAS YOU', 'danger', 2200];
     case 'checkpoint':
       return ['CHECKPOINT ACTIVATED!', 'success', 1600];
     case 'finish':

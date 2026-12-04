@@ -27,15 +27,21 @@ export function createGLTFLoader(): GLTFLoader {
 
 type Listener = (t: TallManTemplate) => void;
 
+/** Loads one rigged, animated monster model once and hands out the prepared template. */
 class TallManAssetsImpl {
   public template: TallManTemplate | null = null;
   private loading: Promise<TallManTemplate | null> | null = null;
   private readonly listeners = new Set<Listener>();
 
+  constructor(
+    private readonly url: string,
+    private readonly label: string
+  ) {}
+
   public load(): Promise<TallManTemplate | null> {
     if (!this.loading) {
       this.loading = createGLTFLoader()
-        .loadAsync(MODEL_URL)
+        .loadAsync(this.url)
         .then((gltf) => {
           this.template = this.prepare(gltf.scene, gltf.animations);
           for (const l of this.listeners) l(this.template);
@@ -43,7 +49,7 @@ class TallManAssetsImpl {
           return this.template;
         })
         .catch((err) => {
-          console.warn('Tall man model failed to load', err);
+          console.warn(`${this.label} model failed to load`, err);
           return null;
         });
     }
@@ -149,6 +155,14 @@ const FRESH_LOOK: Record<string, { roughness: number; env?: number; glow?: numbe
   HeadSkin: { roughness: 0.48, env: 0.4 },
   EyeBall: { roughness: 0.12, env: 0.6 },
   Tongue: { roughness: 0.3, env: 0.55 },
+  // Grinner (grinner.glb): clammy mauve skin (baked colour + normal atlas), glossy black eyes
+  GrinnerSkin: { roughness: 0.45, env: 0.45 },
+  GrinnerEye: { roughness: 0.06, env: 0.9 },
+  GrinnerTeeth: { roughness: 0.3, env: 0.4 },
+  GrinnerClaws: { roughness: 0.35, env: 0.35 },
 };
 
-export const TallManAssets = new TallManAssetsImpl();
+export const TallManAssets = new TallManAssetsImpl(MODEL_URL, 'Tall man');
+
+/** The grinner: 2.2 m, rigged + animated in Blender (E:\s15Ds\models\cocoland\Grinner\grinner.blend), same clip names and sockets. */
+export const GrinnerAssets = new TallManAssetsImpl('/models/grinner.glb', 'Grinner');

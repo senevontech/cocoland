@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import type { PlayerState } from '@shared/types';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
+import * as SkeletonUtils from 'three/examples/jsm/utils/SkeletonUtils.js';
 import { TextureFactory } from './TextureFactory';
 import { PlayerAssets, type PlayerTemplate } from './PlayerAssets';
 
@@ -248,10 +249,69 @@ function makeLook(seed: string): AvatarLook {
   };
 }
 
-/** Googly pupil: a little puck rolling inside the eye, pushed around by gravity and the body's motion */
+/** A bone the avatar poses: its rest local rotation and its rest rotation in model space. */
+interface DrivenBone {
+  bone: THREE.Object3D;
+  rest: THREE.Quaternion;
+  rw: THREE.Quaternion;
+  rwInv: THREE.Quaternion;
+}
+
+interface ClayRig {
+  figure: THREE.Group;
+  bones: Map<string, DrivenBone>;
+}
+
+/** Joint angles of the clay figure (radians, in model axes; see AvatarMesh.poseFigure). */
+const POSE_KEYS = [
+  'lean', 'twist', 'neck', 'headX', 'headY', 'headZ', 'jaw',
+  'armL', 'armR', 'outL', 'outR', 'elbowL', 'elbowR',
+  'thighL', 'thighR', 'shinL', 'shinR', 'footL', 'footR', 'splayL', 'splayR', 'curl',
+] as const;
+type Pose = Record<(typeof POSE_KEYS)[number], number>;
+function restPose(): Pose {
+  const p = {} as Pose;
+  for (const k of POSE_KEYS) p[k] = 0;
+  return p;
+}
+const FINGERS = ['index1', 'index2', 'middle1', 'middle2', 'ring1', 'ring2', 'pinky1', 'pinky2'];
+
+const _qa = new THREE.Quaternion();
+const _qb = new THREE.Quaternion();
+const _eu = new THREE.Euler();
+const _ax = new THREE.Vector3(1, 0, 0);
+const _ay = new THREE.Vector3(0, 1, 0);
+
+/** The player's colour of clay over the figure's baked greyscale clay atlas (AO, lumps, thumbprints). */
+function figureClay(color: string, src: THREE.MeshStandardMaterial): THREE.MeshStandardMaterial {
+  const c = new THREE.Color(color);
+  const common = {
+    color: c,
+    map: src.map,
+    normalMap: src.normalMap,
+    normalScale: src.normalScale.clone(),
+    roughness: 0.82,
+    metalness: 0,
+  };
+  if (avatarLite) return new THREE.MeshStandardMaterial(common);
+  return new THREE.MeshPhysicalMaterial({
+    ...common,
+    // Plasticine: a soft, dusty sheen at grazing angles and the faintest waxy coat
+    sheen: 0.7,
+    sheenColor: c.clone().lerp(new THREE.Color('#ffffff'), 0.55),
+    sheenRoughness: 0.55,
+    clearcoat: 0.06,
+    clearcoatRoughness: 0.6,
+  });
+}
+
+/** Googly pupil: a little puck rolling over the eyeball, pushed around by gravity and the body's motion */
 interface Googly {
-  base: THREE.Vector3;
-  /** Travel radius inside the eye (model units) */
+  /** Pivot at the eyeball centre: turning it rolls the pupil over the surface */
+  pivot: THREE.Object3D;
+  /** The eye's resting rotation in model space (pupil motion is worked out in model axes) */
+  eyeRest: THREE.Quaternion;
+  /** How far the pupil can roll from the middle (radians) */
   range: number;
   x: number;
   y: number;
@@ -289,6 +349,10 @@ export class AvatarMesh {
   private readonly leftLeg = new THREE.Group();
   private readonly rightLeg = new THREE.Group();
   private readonly nameplate: THREE.Sprite;
+  /** The rigged clay figure, once loaded (posed bone by bone every frame) */
+  private rig: ClayRig | null = null;
+  private readonly pose = restPose();
+  private eyeScale = 1;
 
   private animPhase = 0;
   private isFirstPersonLocal = false;
@@ -399,99 +463,88 @@ export class AvatarMesh {
   }
 
   /**
-   * Replaces the built-in geometry with the Blender clay puppet. The same groups (arms, legs,
-   * face, squash) keep animating it, so every pose and expression still works.
+   * Replaces the built-in geometry with the rigged Blender clay figure. Squash, lean and waddle
+   * still act on the groups above it; arms, legs, head, jaw and fingers are posed bone by bone.
    */
   private applyClayModel(t: PlayerTemplate): void {
     const look = this.look;
-    // One colour of clay (the player's); every mesh carries baked AO + mottling in its vertex colours
+    const figure = SkeletonUtils.clone(t.scene) as THREE.Group;
+    // Rest orientations, measured before the figure goes under the (non-uniformly) scaled groups
+    figure.updateMatrixWorld(true);
+    const rootInv = figure.matrixWorld.clone().invert();
+    const restOf = (o: THREE.Object3D) => {
+      const q = new THREE.Quaternion();
+      new THREE.Matrix4().multiplyMatrices(rootInv, o.matrixWorld).decompose(new THREE.Vector3(), q, new THREE.Vector3());
+      return q;
+    };
+    const bones = new Map<string, DrivenBone>();
+    figure.traverse((o) => {
+      if (!(o as THREE.Bone).isBone) return;
+      const rw = restOf(o);
+      bones.set(o.name, { bone: o, rest: o.quaternion.clone(), rw, rwInv: rw.clone().invert() });
+    });
+
+    // Materials: one colour of clay (the player's) over the baked greyscale clay atlas
     const lite = avatarLite;
-    const mats: Record<string, THREE.Material> = {
-      ClayMain: clayMaterial(this.colorHex, true),
-      EyeWhite: lite
-        ? new THREE.MeshStandardMaterial({ color: '#ffffff', roughness: 0.12, vertexColors: true })
-        : new THREE.MeshPhysicalMaterial({ color: '#ffffff', roughness: 0.15, clearcoat: 1, clearcoatRoughness: 0.05, vertexColors: true }),
-      Pupil: lite
-        ? new THREE.MeshStandardMaterial({ color: '#0b0b0b', roughness: 0.15 })
-        : new THREE.MeshPhysicalMaterial({ color: '#0b0b0b', roughness: 0.2, clearcoat: 1, clearcoatRoughness: 0.05 }),
-    };
-    const part = (name: keyof PlayerTemplate['parts']): THREE.Object3D => {
-      const o = t.parts[name].clone(); // geometry is shared between all players
-      o.position.set(0, 0, 0);
-      o.rotation.set(0, 0, 0);
-      o.scale.set(1, 1, 1);
-      o.traverse((c) => {
-        const mesh = c as THREE.Mesh;
-        if (!mesh.isMesh) return;
-        const srcMat = mesh.material as THREE.Material;
-        mesh.material = mats[srcMat.name] ?? mats.ClayMain;
-        mesh.castShadow = srcMat.name === 'ClayMain';
-        mesh.receiveShadow = true;
-      });
-      return o;
-    };
-    const pivot = (name: keyof PlayerTemplate['parts']) => t.parts[name].position;
+    let clayMat: THREE.Material | null = null;
+    const eyeWhite = lite
+      ? new THREE.MeshStandardMaterial({ color: '#f4f1e8', roughness: 0.15 })
+      : new THREE.MeshPhysicalMaterial({ color: '#f4f1e8', roughness: 0.18, clearcoat: 1, clearcoatRoughness: 0.05 });
+    const pupilMat = lite
+      ? new THREE.MeshStandardMaterial({ color: '#0b0b0b', roughness: 0.15 })
+      : new THREE.MeshPhysicalMaterial({ color: '#0b0b0b', roughness: 0.2, clearcoat: 1, clearcoatRoughness: 0.05 });
+    figure.traverse((o) => {
+      const mesh = o as THREE.Mesh;
+      if (!mesh.isMesh) return;
+      const src = mesh.material as THREE.MeshStandardMaterial;
+      if (src.name === 'ClayMain') {
+        if (!clayMat) clayMat = figureClay(this.colorHex, src);
+        mesh.material = clayMat;
+        mesh.castShadow = true;
+      } else if (src.name === 'EyeWhite') {
+        mesh.material = eyeWhite;
+      } else if (src.name === 'Pupil') {
+        mesh.material = pupilMat;
+      }
+      mesh.receiveShadow = true;
+      mesh.frustumCulled = false; // skinned bounds don't follow the pose
+    });
 
-    // Build: wider / taller, about the feet
-    this.shape.scale.set(look.width, look.height, look.width);
-
-    this.squash.remove(this.torsoMesh);
-    if (this.curl) this.squash.remove(this.curl);
+    // Swap the built-in body out
+    this.squash.clear();
     this.curl = null;
-    this.torsoMesh = part('Body');
-    this.squash.add(this.torsoMesh);
-    this.nameplate.position.y = 2.0 * look.height;
+    this.squash.add(figure);
+    this.torsoMesh = figure;
+    this.shape.scale.set(look.width, look.height, look.width);
+    this.nameplate.position.y = 2.15 * look.height;
 
-    // Limbs: same groups, re-pivoted to the puppet's shoulders and hips. The arms are modelled
-    // hands-on-hips; the inner tilt cancels the animation's resting arm spread so they stay there.
-    const th = look.limbThickness;
-    for (const [grp, name, rest] of [
-      [this.leftArm, 'ArmL', 0.32],
-      [this.rightArm, 'ArmR', -0.32],
-      [this.leftLeg, 'LegL', 0],
-      [this.rightLeg, 'LegR', 0],
-    ] as const) {
-      grp.clear();
-      grp.position.copy(pivot(name));
-      const limb = part(name);
-      limb.rotation.z = rest;
-      limb.scale.set(th, 1, th);
-      grp.add(limb);
-    }
-
-    // Face: just the googly eyes. Pupils ride inside the eye groups and roll around.
-    this.face.clear();
-    this.face.position.set(0, 0, 0);
-    this.face.rotation.set(0, 0, 0);
+    // Googly eyes: a pivot at each eyeball centre carries its pupil round the surface
     this.eyes.length = 0;
     this.pupils.length = 0;
     this.brows.length = 0;
     this.browBase.length = 0;
     this.googly = [];
+    this.eyeScale = look.eyeSize;
     for (const side of ['L', 'R'] as const) {
-      const eye = new THREE.Group();
-      eye.position.copy(pivot(`Eye${side}`));
-      const white = part(`Eye${side}`);
-      white.scale.setScalar(look.eyeSize);
-      eye.add(white);
-      const pupil = new THREE.Group();
-      const base = pivot(`Pupil${side}`).clone().sub(eye.position).multiplyScalar(look.eyeSize);
-      pupil.position.copy(base);
-      const pupilMesh = part(`Pupil${side}`);
-      pupilMesh.scale.setScalar(look.eyeSize * look.pupilSize);
-      pupil.add(pupilMesh);
-      eye.add(pupil);
-      this.face.add(eye);
+      const eye = figure.getObjectByName(`Eye${side}`)!;
+      const pupil = figure.getObjectByName(`Pupil${side}`)!;
+      const eyeRest = restOf(eye);
+      const pivot = new THREE.Group();
+      eye.add(pivot);
+      pivot.add(pupil); // keeps its offset from the eye centre
+      pupil.scale.setScalar(look.pupilSize);
+      eye.scale.setScalar(look.eyeSize);
       this.eyes.push(eye);
       this.pupils.push(pupil);
-      // eye radius 0.078, pupil 0.046 in the model
-      const range = Math.max(0.006, (0.078 - 0.046 * look.pupilSize) * look.eyeSize - 0.006);
-      this.googly.push({ base, range, x: 0, y: -1, vx: 0, vy: 0 });
+      // eyeball radius 0.05, pupil 0.0195: roll until the pupil's edge nears the rim of the visible eye
+      this.googly.push({ pivot, eyeRest, range: 0.5 / Math.max(0.85, look.pupilSize), x: 0, y: -1, vx: 0, vy: 0 });
     }
-    this.mouth = new THREE.Group(); // no mouth on this puppet (expressions write to a dummy)
+    this.face.clear();
+    this.mouth = new THREE.Group(); // the jaw bone does the expressions
 
+    this.rig = { figure, bones };
     // Arrived while already in first person: keep the body hidden
-    if (this.isFirstPersonLocal) this.torsoMesh.visible = false;
+    if (this.isFirstPersonLocal) figure.visible = false;
   }
 
   /**
@@ -507,7 +560,7 @@ export class AvatarMesh {
     this.lastVx = state.vx;
     this.lastVz = state.vz;
     this.lastVyG = state.vy;
-    // Acceleration along the puppet's right (local +X) axis
+    // Acceleration along the puppet's local +X axis
     const right = ax * Math.cos(state.yaw) - az * Math.sin(state.yaw);
     const w = this.look.wobble;
     for (let i = 0; i < this.googly.length; i++) {
@@ -530,7 +583,145 @@ export class AvatarMesh {
           g.vy -= out * g.y * 1.35;
         }
       }
-      this.pupils[i].position.set(g.base.x + g.x * g.range, g.base.y + g.y * g.range, g.base.z);
+      // Roll about the model's vertical (sideways) and sideways (up / down) axes, then into the eye's own frame
+      _qa.setFromAxisAngle(_ay, g.x * g.range);
+      _qb.setFromAxisAngle(_ax, -g.y * g.range * 0.8);
+      _qa.multiply(_qb);
+      g.pivot.quaternion.copy(g.eyeRest).invert().multiply(_qa).multiply(g.eyeRest);
+    }
+  }
+
+  /** Sets a bone from a rotation given in model axes (x = pitch, y = turn, z = roll), relative to its rest pose. */
+  private setBone(name: string, x: number, y: number, z: number): void {
+    const b = this.rig?.bones.get(name);
+    if (!b) return;
+    _qa.setFromEuler(_eu.set(x, y, z, 'XYZ'));
+    b.bone.quaternion.copy(b.rest).multiply(_qb.copy(b.rwInv).multiply(_qa).multiply(b.rw));
+  }
+
+  /** Works out this frame's pose for the clay figure from the player's state, eases toward it and applies it. */
+  private poseFigure(state: PlayerState, dt: number, speed: number, scared: boolean): void {
+    const t: Pose = restPose();
+    const ph = this.animPhase;
+    if (state.status === 'catching') {
+      // Held by a monster: flailing, kicking, mouth wide open
+      t.armL = -2.2 + Math.sin(ph) * 0.6;
+      t.armR = -2.2 - Math.sin(ph) * 0.6;
+      t.outL = t.outR = 0.7 + Math.sin(ph * 1.3) * 0.4;
+      t.elbowL = t.elbowR = 0.5;
+      t.thighL = Math.sin(ph * 1.3) * 0.7;
+      t.thighR = -t.thighL;
+      t.shinL = t.shinR = 0.8;
+      t.headZ = Math.sin(ph * 0.9) * 0.25;
+      t.headX = -0.25;
+      t.jaw = 0.42;
+      t.curl = -0.3;
+    } else if (state.swimming) {
+      // Doggy paddle, face held up out of the water
+      const s = Math.sin(ph);
+      t.lean = 0.55;
+      t.neck = -0.25;
+      t.headX = -0.45;
+      t.armL = -1.7 + s * 0.7;
+      t.armR = -1.7 - s * 0.7;
+      t.outL = t.outR = 0.25;
+      t.elbowL = 0.6 - s * 0.4;
+      t.elbowR = 0.6 + s * 0.4;
+      t.thighL = s * 0.45;
+      t.thighR = -s * 0.45;
+      t.shinL = t.shinR = 0.5;
+      t.jaw = 0.22;
+      t.curl = 0.2;
+    } else if (!state.grounded) {
+      // Airborne: arms flung up and out, one knee tucked, a happy shout
+      t.armL = t.armR = -0.35;
+      t.outL = 1.9 + Math.sin(ph) * 0.25;
+      t.outR = 1.9 - Math.sin(ph) * 0.25;
+      t.elbowL = t.elbowR = 0.35;
+      t.thighL = -0.95;
+      t.shinL = 1.4;
+      t.thighR = 0.15;
+      t.shinR = 0.55;
+      t.footR = 0.4;
+      t.splayL = t.splayR = 0.12;
+      t.headX = -0.15;
+      t.jaw = state.vy > 0 ? 0.3 : 0.18;
+      t.curl = -0.25;
+    } else if (speed > 0.4) {
+      // Long loping strides: knees lift on the swing, arms swing opposite with bent elbows
+      const run = THREE.MathUtils.clamp((speed - 4) / 4, 0, 1);
+      const s = Math.sin(ph);
+      const c = Math.cos(ph);
+      const reach = 0.5 + run * 0.35;
+      t.thighL = -reach * s;
+      t.thighR = reach * s;
+      t.shinL = 0.15 + (0.9 + run * 0.7) * Math.max(0, c);
+      t.shinR = 0.15 + (0.9 + run * 0.7) * Math.max(0, -c);
+      t.footL = -0.35 * Math.max(0, c) + 0.2 * Math.max(0, -c);
+      t.footR = -0.35 * Math.max(0, -c) + 0.2 * Math.max(0, c);
+      t.armL = (0.45 + run * 0.4) * s;
+      t.armR = -(0.45 + run * 0.4) * s;
+      t.elbowL = 0.25 + run * 0.9 + Math.max(0, -s) * 0.3;
+      t.elbowR = 0.25 + run * 0.9 + Math.max(0, s) * 0.3;
+      t.outL = t.outR = 0.1 + run * 0.08;
+      t.lean = 0.08 + run * 0.18;
+      t.twist = -s * 0.18;
+      t.neck = run * 0.15;
+      t.headX = -run * 0.2;
+      t.headZ = s * 0.06;
+      t.curl = 0.35 + run * 0.6;
+    } else {
+      // Idle: a loose sway, the occasional head tilt, fingers relaxed
+      const sw = Math.sin(this.time * 1.1);
+      t.armL = Math.sin(ph) * 0.05;
+      t.armR = -Math.sin(ph) * 0.05;
+      t.outL = t.outR = 0.1;
+      t.elbowL = t.elbowR = 0.15;
+      t.headZ = Math.sin(this.time * 0.45) * 0.12;
+      t.headY = Math.sin(this.time * 0.31) * 0.2;
+      t.twist = sw * 0.04;
+      t.curl = 0.3;
+    }
+    if (state.shoveAnimTimer > 0) {
+      // Both hands thrust forward
+      t.armL = t.armR = -1.5;
+      t.outL = t.outR = -0.12;
+      t.elbowL = t.elbowR = 0.05;
+      t.lean = Math.max(t.lean, 0.3);
+      t.curl = -0.2;
+      t.jaw = 0.15;
+    }
+    if (state.stunTimer > 0 && state.status === 'alive') {
+      t.headZ += Math.sin(this.time * 9) * 0.3;
+      t.headY += Math.cos(this.time * 7) * 0.25;
+      t.jaw = Math.max(t.jaw, 0.2);
+    }
+    if (scared) t.jaw = Math.max(t.jaw, 0.28);
+
+    const k = Math.min(1, dt * 14);
+    const p = this.pose;
+    for (const key of POSE_KEYS) p[key] += (t[key] - p[key]) * k;
+
+    this.setBone('spine', p.lean * 0.5, p.twist * 0.5, 0);
+    this.setBone('chest', p.lean * 0.5, p.twist * 0.5, 0);
+    this.setBone('neck', p.neck, -p.twist * 0.5, 0);
+    this.setBone('head', p.headX - p.lean * 0.6, p.headY - p.twist * 0.5, p.headZ);
+    this.setBone('jaw', p.jaw, 0, 0);
+    this.setBone('upper_armL', p.armL, 0, p.outL);
+    this.setBone('upper_armR', p.armR, 0, -p.outR);
+    this.setBone('forearmL', -p.elbowL, 0, 0);
+    this.setBone('forearmR', -p.elbowR, 0, 0);
+    this.setBone('thighL', p.thighL, 0, p.splayL);
+    this.setBone('thighR', p.thighR, 0, -p.splayR);
+    this.setBone('shinL', p.shinL, 0, 0);
+    this.setBone('shinR', p.shinR, 0, 0);
+    this.setBone('footL', p.footL, 0, 0);
+    this.setBone('footR', p.footR, 0, 0);
+    // Fingers curl toward the palm (palms face the thighs); negative = splayed
+    for (const f of FINGERS) {
+      const seg = f.endsWith('1') ? 0.8 : 1.1;
+      this.setBone(`${f}L`, 0, 0, -p.curl * seg);
+      this.setBone(`${f}R`, 0, 0, p.curl * seg);
     }
   }
 
@@ -665,6 +856,13 @@ export class AvatarMesh {
       lean += Math.cos(this.time * 13) * 0.06;
     }
 
+    const scaredNow = state.status === 'catching' || state.health < 40;
+    if (this.rig) {
+      this.poseFigure(state, dt, speed, scaredNow);
+      // The skeleton swings the limbs: keep the whole-body lean / roll gentle
+      lean *= 0.35;
+      roll *= 0.6;
+    }
     const k = Math.min(1, dt * 14);
     const lerpR = (o: THREE.Object3D, x: number, z: number) => {
       o.rotation.x += (x - o.rotation.x) * k;
@@ -698,6 +896,12 @@ export class AvatarMesh {
     // Plastic googly eyes don't blink
     const eyeOpen = googly ? 1 : 1 - Math.sin(this.blink * Math.PI) * 0.92;
     for (let i = 0; i < 2; i++) {
+      if (this.rig) {
+        // Wide eyes, tiny pupils when scared
+        this.eyes[i].scale.setScalar(this.eyeScale * (scared ? 1.1 : 1));
+        this.pupils[i].scale.setScalar(this.look.pupilSize * (scared ? 0.7 : 1));
+        continue;
+      }
       this.eyes[i].scale.set(scared ? 1.12 : 1, (scared ? 1.18 : 1) * eyeOpen, 1);
       this.pupils[i].scale.setScalar(scared ? 0.7 : 1);
       // Brows: worried when hurt, determined while running

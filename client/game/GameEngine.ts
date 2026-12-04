@@ -292,7 +292,7 @@ export class GameEngine {
   private placeTallManPrey(monsters: MonsterState[], players: PlayerState[]): void {
     const held = new Set<string>();
     for (const m of monsters) {
-      if (m.kind !== 'tallman' || !m.targetPlayerId) continue;
+      if ((m.kind !== 'tallman' && m.kind !== 'grinner') || !m.targetPlayerId) continue;
       if (m.mode !== 'grabbing' && m.mode !== 'devouring') continue;
       const avatar = this.avatars.get(m.targetPlayerId);
       const tm = this.monsters?.getTallMan(m.id);
@@ -331,6 +331,10 @@ export class GameEngine {
   private updateTallManWake(monsters: MonsterState[], dt: number): void {
     if (!this.world) return;
     for (const m of monsters) {
+      if (m.kind === 'grinner') {
+        this.updateGrinnerWake(m, dt);
+        continue;
+      }
       if (m.kind !== 'tallman') continue;
       const moving = m.patrolSpeed > 0.25;
       let t = (this.wadeTimers.get(m.id) ?? 0) - dt;
@@ -345,6 +349,25 @@ export class GameEngine {
       }
       this.wadeTimers.set(m.id, t);
     }
+  }
+
+  /** Grinners: rings round the neck while it squats and waddles, churning water round its legs when it stands and runs. */
+  private updateGrinnerWake(m: MonsterState, dt: number): void {
+    if (!this.world) return;
+    const standing = (m.rise ?? 0) > 0.5;
+    const moving = m.patrolSpeed > 0.6;
+    let t = (this.wadeTimers.get(m.id) ?? 0) - dt;
+    if (t <= 0) {
+      t = standing ? (moving ? Math.max(0.1, 0.5 - m.patrolSpeed * 0.01) : 1.2) : moving ? 0.5 : 1.6;
+      // Standing: alternate legs; squatting: around the neck
+      const side = Math.random() < 0.5 ? -1 : 1;
+      const off = standing ? 1.1 : 0;
+      const x = m.x + Math.cos(m.yaw) * side * off;
+      const z = m.z - Math.sin(m.yaw) * side * off;
+      this.world.water.addSplashRipple(x, z, standing ? 0.6 + m.patrolSpeed * 0.03 : moving ? 0.55 : 0.35);
+      if (standing && m.patrolSpeed > 3) this.particles.emitSplash(x, 0, z, 10, 1.0);
+    }
+    this.wadeTimers.set(m.id, t);
   }
 
   /** Water churning around the serpent while it hauls itself out or slides back under. */
@@ -610,6 +633,34 @@ export class GameEngine {
           break;
         }
         case 'tallman_kill':
+          SoundEngine.playSerpentKill();
+          if (isLocal) this.cameraController.triggerShake(0.6);
+          break;
+        case 'grinner_hunt': {
+          // It stands up out of the water: a burst of spray where the face was
+          SoundEngine.playSplash();
+          this.world?.water.addSplashRipple(ev.x, ev.z, 2.4);
+          this.particles.emitSplash(ev.x, 0, ev.z, 60, 2.0);
+          const cam = this.cameraController.camera.position;
+          const d = Math.hypot(cam.x - ev.x, cam.z - ev.z);
+          if (isLocal || d < 60) SoundEngine.playSerpentRise(isLocal ? 1 : Math.max(0.3, 1 - d / 60));
+          if (isLocal) {
+            this.cameraController.triggerShake(0.25);
+            vibrate([40, 30, 40, 30, 40]);
+          }
+          break;
+        }
+        case 'grinner_grab': {
+          SoundEngine.playSerpentStrike();
+          this.world?.water.addSplashRipple(ev.x, ev.z, 2.0);
+          this.particles.emitSplash(ev.x, 0, ev.z, 50, 1.8);
+          if (isLocal) {
+            this.cameraController.triggerShake(0.8);
+            vibrate([200, 60, 300]);
+          }
+          break;
+        }
+        case 'grinner_kill':
           SoundEngine.playSerpentKill();
           if (isLocal) this.cameraController.triggerShake(0.6);
           break;
