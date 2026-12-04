@@ -189,7 +189,11 @@ export interface MonsterState {
    * giants; 'grinner' = the three-eyed lurkers (modes: lurking, hunting, grabbing, devouring, staring,
    * sinking, stunned; `rise` 0 = squatting, head out of the water, 1 = standing waist deep)
    */
-  kind?: 'angler' | 'serpent' | 'tallman' | 'grinner';
+  kind?: 'angler' | 'serpent' | 'tallman' | 'grinner' | 'fish' | 'beast';
+  /** Hunting: damage taken (decays for tall men / grinners; the beast keeps it) */
+  hp?: number;
+  /** Beast: seconds left above water */
+  life?: number;
   mode:
     | 'patrol'
     | 'surging'
@@ -287,6 +291,10 @@ export interface PlayerState {
   huntBuff: number;
   /** Index of the last tidal wave that hit this player (each wave hits once) */
   tideHit: number;
+  /** Hunting weapon brought into the match (see shared/weapons.ts) */
+  weapon?: string;
+  /** Damage this player has dealt the leviathan */
+  bossDamage: number;
   lastProcessedInputSeq: number;
 }
 
@@ -347,7 +355,21 @@ export type SimEventType =
   /** A whirlpool dragged playerId under */
   | 'whirl_drown'
   /** playerId earned a monster bounty (dir = points) */
-  | 'bounty';
+  | 'bounty'
+  /** playerId floored a tall man / grinner for good (monsterId) */
+  | 'takedown'
+  /** The legendary beast surfaced */
+  | 'beast_rise'
+  /** playerId landed the final blow on the beast */
+  | 'beast_down'
+  /** playerId hit the leviathan */
+  | 'boss_hit'
+  /** The leviathan was driven off (playerId: final blow) */
+  | 'boss_repelled'
+  /** playerId threw bait to (x, z) */
+  | 'bait'
+  /** playerId caught a lake creature */
+  | 'creature';
 
 export interface SimEvent {
   type: SimEventType;
@@ -357,6 +379,8 @@ export interface SimEvent {
   slabId?: string;
   /** Gust direction (-1 = toward -X, +1 = toward +X) */
   dir?: number;
+  /** Weapon that fired a 'harpoon' (shot) event */
+  weapon?: string;
   /** Harpoon end point / serpent strike origin */
   tx?: number;
   ty?: number;
@@ -387,6 +411,15 @@ export interface SimulationState {
   endReason: string | null;
   /** Match time the leviathan rose (first gate opened), or null while it sleeps */
   bossSince: number | null;
+  /** Damage the leviathan has taken; at LEVIATHAN_HP it is driven off for good */
+  bossHp: number;
+  /** Seconds it has spent stalled (hit, blinded): its sweep line is that far behind schedule */
+  bossPause: number;
+  /** Match time it stays stalled until */
+  bossStallUntil: number;
+  bossDown: boolean;
+  /** Bait thrown into the water: tall men nearby go for it instead */
+  baits: Array<{ x: number; z: number; until: number; owner: string }>;
 }
 
 export interface LobbyPlayer {

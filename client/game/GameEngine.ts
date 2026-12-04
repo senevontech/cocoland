@@ -13,6 +13,7 @@ import { CameraController, type CameraViewMode } from '../engine/CameraControlle
 import { MonsterSystem } from '../engine/MonsterSystem';
 import { ParticleSystem } from '../engine/ParticleSystem';
 import { TextureFactory } from '../engine/TextureFactory';
+import { weaponOf } from '@shared/weapons';
 import { ObjectiveRenderer } from '../engine/ObjectiveRenderer';
 import { WorldRenderer } from '../engine/WorldRenderer';
 import { isTouchDevice, vibrate } from './TouchControls';
@@ -32,9 +33,21 @@ interface HarpoonFx {
   mesh: THREE.Mesh;
   from: THREE.Vector3;
   to: THREE.Vector3;
+  /** Negative: a short delay before it fires (assault bursts) */
   t: number;
   dur: number;
   hit: boolean;
+  /** Arc height (harpoons, flares and bait are lobbed; bullets fly straight) */
+  arc: number;
+  weapon: string;
+}
+
+/** A glow that lingers where a flare burst or bait landed */
+interface GlowFx {
+  sprite: THREE.Sprite;
+  t: number;
+  life: number;
+  bob: boolean;
 }
 
 export class GameEngine {
@@ -64,6 +77,11 @@ export class GameEngine {
   private readonly harpoons: HarpoonFx[] = [];
   private readonly harpoonGeo = new THREE.CylinderGeometry(0.035, 0.035, 1.6, 5).rotateX(Math.PI / 2);
   private readonly harpoonMat = new THREE.MeshStandardMaterial({ color: '#3b3530', metalness: 0.6, roughness: 0.4 });
+  private readonly tracerGeo = new THREE.CylinderGeometry(0.03, 0.03, 0.9, 4).rotateX(Math.PI / 2);
+  private readonly ballGeo = new THREE.SphereGeometry(0.16, 8, 6);
+  private readonly weaponMats = new Map<string, THREE.Material>();
+  private readonly glows: GlowFx[] = [];
+  private glowTex: THREE.CanvasTexture | null = null;
   private serpentRippleTimer = 0;
   public readonly isTouch = isTouchDevice();
   /** Runs right after each frame is drawn, while the framebuffer can still be read. */
@@ -231,6 +249,11 @@ export class GameEngine {
     this.strikeMarkers.clear();
     for (const h of this.harpoons) this.scene.remove(h.mesh);
     this.harpoons.length = 0;
+    for (const g of this.glows) {
+      this.scene.remove(g.sprite);
+      (g.sprite.material as THREE.SpriteMaterial).dispose();
+    }
+    this.glows.length = 0;
     this.landingRing.visible = false;
   }
 
@@ -414,26 +437,98 @@ export class GameEngine {
     for (let i = this.harpoons.length - 1; i >= 0; i--) {
       const h = this.harpoons[i];
       h.t += dt;
+      if (h.t < 0) continue;
+      h.mesh.visible = true;
       const k = Math.min(1, h.t / h.dur);
       h.mesh.position.lerpVectors(h.from, h.to, k);
-      h.mesh.position.y += Math.sin(k * Math.PI) * 0.6;
+      h.mesh.position.y += Math.sin(k * Math.PI) * h.arc;
       if (k >= 1) {
-        this.particles.emitSplash(h.to.x, Math.max(0, h.to.y), h.to.z, h.hit ? 26 : 12, h.hit ? 1.1 : 0.7);
-        this.world?.water.addSplashRipple(h.to.x, h.to.z, h.hit ? 1.0 : 0.6);
+        if (h.weapon === 'flare') {
+          this.addGlow(h.to.x, Math.max(2, h.to.y), h.to.z, '#ff4d57', 9, 2.2, false);
+          this.particles.emitDust(h.to.x, Math.max(2, h.to.y), h.to.z, 22);
+        } else if (h.weapon === 'bait') {
+          this.particles.emitSplash(h.to.x, 0, h.to.z, 10, 0.5);
+        } else {
+          const bullet = h.weapon === 'shotgun' || h.weapon === 'assault';
+          this.particles.emitSplash(h.to.x, Math.max(0, h.to.y), h.to.z, h.hit ? (bullet ? 10 : 26) : bullet ? 4 : 12, h.hit ? 1.1 : 0.7);
+          if (!bullet || h.hit) this.world?.water.addSplashRipple(h.to.x, h.to.z, h.hit ? 1.0 : 0.6);
+        }
         this.scene.remove(h.mesh);
         this.harpoons.splice(i, 1);
       }
     }
+    for (let i = this.glows.length - 1; i >= 0; i--) {
+      const g = this.glows[i];
+      g.t += dt;
+      const k = g.t / g.life;
+      const mat = g.sprite.material as THREE.SpriteMaterial;
+      mat.opacity = g.bob ? 0.65 + Math.sin(g.t * 6) * 0.25 : Math.max(0, 1 - k);
+      if (g.bob) g.sprite.position.y = 0.35 + Math.sin(g.t * 3) * 0.12;
+      if (k >= 1) {
+        this.scene.remove(g.sprite);
+        mat.dispose();
+        this.glows.splice(i, 1);
+      }
+    }
+  }
+
+  private weaponMaterial(weapon: string): THREE.Material {
+    let mat = this.weaponMats.get(weapon);
+    if (!mat) {
+      const spec = weaponOf(weapon);
+      mat = weapon === 'harpoon'
+        ? this.harpoonMat
+        : new THREE.MeshBasicMaterial({ color: spec.color, toneMapped: false, fog: false });
+      this.weaponMats.set(weapon, mat);
+    }
+    return mat;
+  }
+
+  private addGlow(x: number, y: number, z: number, color: string, size: number, life: number, bob: boolean): void {
+    if (!this.glowTex) {
+      const c = document.createElement('canvas');
+      c.width = c.height = 64;
+      const g = c.getContext('2d')!;
+      const grad = g.createRadialGradient(32, 32, 0, 32, 32, 32);
+      grad.addColorStop(0, 'rgba(255,255,255,1)');
+      grad.addColorStop(0.35, 'rgba(255,255,255,0.55)');
+      grad.addColorStop(1, 'rgba(255,255,255,0)');
+      g.fillStyle = grad;
+      g.fillRect(0, 0, 64, 64);
+      this.glowTex = new THREE.CanvasTexture(c);
+    }
+    const mat = new THREE.SpriteMaterial({ map: this.glowTex, color, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, fog: false });
+    const sprite = new THREE.Sprite(mat);
+    sprite.position.set(x, y, z);
+    sprite.scale.setScalar(size);
+    this.scene.add(sprite);
+    this.glows.push({ sprite, t: 0, life, bob });
   }
 
   private launchHarpoon(ev: SimEvent): void {
+    const weapon = ev.weapon ?? 'harpoon';
     const from = new THREE.Vector3(ev.x, ev.y, ev.z);
     const to = new THREE.Vector3(ev.tx ?? ev.x, ev.ty ?? 0, ev.tz ?? ev.z);
-    const mesh = new THREE.Mesh(this.harpoonGeo, this.harpoonMat);
-    mesh.position.copy(from);
-    mesh.lookAt(to);
-    this.scene.add(mesh);
-    this.harpoons.push({ mesh, from, to, t: 0, dur: Math.max(0.12, from.distanceTo(to) / 45), hit: !!ev.monsterId });
+    const bullet = weapon === 'shotgun' || weapon === 'assault';
+    // pellets spread; an assault burst comes out as a quick rattle
+    const pellets = weapon === 'shotgun' ? 6 : 1;
+    const rounds = weapon === 'assault' ? 4 : 1;
+    for (let r = 0; r < rounds; r++) {
+      for (let k = 0; k < pellets; k++) {
+        const dest = to.clone();
+        if (weapon === 'shotgun') dest.add(new THREE.Vector3((Math.random() - 0.5) * 1.4, (Math.random() - 0.5) * 0.8, (Math.random() - 0.5) * 1.4));
+        if (weapon === 'assault') dest.add(new THREE.Vector3((Math.random() - 0.5) * 0.5, (Math.random() - 0.5) * 0.5, (Math.random() - 0.5) * 0.5));
+        const geo = bullet ? this.tracerGeo : weapon === 'flare' || weapon === 'bait' ? this.ballGeo : this.harpoonGeo;
+        const mesh = new THREE.Mesh(geo, this.weaponMaterial(weapon));
+        mesh.position.copy(from);
+        mesh.lookAt(dest);
+        mesh.visible = r === 0;
+        this.scene.add(mesh);
+        const speed = bullet ? 120 : weapon === 'spear' ? 70 : weapon === 'flare' ? 30 : weapon === 'bait' ? 22 : 45;
+        const arc = bullet ? 0 : weapon === 'flare' ? 4 : weapon === 'bait' ? 3 : weapon === 'spear' ? 0.25 : 0.6;
+        this.harpoons.push({ mesh, from, to: dest, t: -r * 0.09, dur: Math.max(0.06, from.distanceTo(dest) / speed), hit: !!ev.monsterId, arc, weapon });
+      }
+    }
   }
 
   /** Pulsing red danger zones under telegraphed monster strikes. */
@@ -597,8 +692,39 @@ export class GameEngine {
           }
           break;
         case 'harpoon':
-          SoundEngine.playHarpoon();
+          if (ev.weapon === 'shotgun' || ev.weapon === 'assault') SoundEngine.playStrike();
+          else if (ev.weapon === 'flare') SoundEngine.playVentWarn();
+          else SoundEngine.playHarpoon();
           this.launchHarpoon(ev);
+          break;
+        case 'bait':
+          this.addGlow(ev.x, 0.35, ev.z, '#ff9a3c', 2.4, ev.dir ?? 6, true);
+          break;
+        case 'takedown':
+          SoundEngine.playVictory();
+          this.particles.emitSplash(ev.x, 0, ev.z, 60, 2.2);
+          this.world?.water.addSplashRipple(ev.x, ev.z, 3);
+          if (isLocal) this.cameraController.triggerShake(0.4);
+          break;
+        case 'creature':
+          this.particles.emitSplash(ev.x, 0, ev.z, 14, 0.8);
+          break;
+        case 'beast_rise':
+          SoundEngine.playSerpentRise(1.3);
+          this.particles.emitSplash(ev.x, 0, ev.z, 80, 2.6);
+          this.world?.water.addSplashRipple(ev.x, ev.z, 4);
+          break;
+        case 'beast_down':
+          SoundEngine.playVictory();
+          this.particles.emitSplash(ev.x, 0, ev.z, 90, 2.8);
+          break;
+        case 'boss_hit':
+          if (isLocal) SoundEngine.playStrike();
+          break;
+        case 'boss_repelled':
+          SoundEngine.playSerpentKill();
+          SoundEngine.playVictory();
+          this.cameraController.triggerShake(0.6);
           break;
         case 'serpent_rise': {
           const cam = this.cameraController.camera.position;

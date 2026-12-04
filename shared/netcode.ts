@@ -32,7 +32,7 @@ const PLAYER_KEYS = [
   'coyoteTimer', 'jumpBufferTimer', 'shoveCooldown', 'shoveAnimTimer', 'stunTimer', 'catchTimer',
   'respawnTimer', 'checkpointIndex', 'checkpointX', 'checkpointY', 'checkpointZ', 'finishTime',
   'maxProgressZ', 'survivalTime', 'deaths', 'shovesLanded', 'health', 'sinceHurt', 'hurtGrace',
-  'harpoonCooldown', 'swimming', 'lastProcessedInputSeq', 'relicMask', 'bounty', 'huntBuff', 'tideHit',
+  'harpoonCooldown', 'swimming', 'lastProcessedInputSeq', 'relicMask', 'bounty', 'huntBuff', 'tideHit', 'bossDamage',
 ] as const satisfies readonly (keyof PlayerState)[];
 
 /** What a guest reports about its own runner */
@@ -46,7 +46,7 @@ const HOST_KEYS = PLAYER_KEYS.filter(
 const MONSTER_KEYS = [
   'homeX', 'homeZ', 'x', 'y', 'z', 'yaw', 'patrolPhase', 'mode', 'targetPlayerId', 'actionTimer',
   'jawOpen', 'strikeX', 'strikeY', 'strikeZ', 'strikeWindup', 'strikeCooldown', 'gripX', 'gripY',
-  'gripZ', 'gripSlabId', 'rise',
+  'gripZ', 'gripSlabId', 'rise', 'hp', 'life',
 ] as const satisfies readonly (keyof MonsterState)[];
 
 const SLAB_KEYS = [
@@ -67,7 +67,7 @@ function pack<T extends object>(obj: T, keys: readonly (keyof T)[]): Packed {
 }
 
 /** Optional fields: sent as null when unset, restored as undefined. */
-const OPTIONAL = new Set<string>(['swimming', 'rise', 'gripX', 'gripY', 'gripZ', 'gripSlabId']);
+const OPTIONAL = new Set<string>(['swimming', 'rise', 'gripX', 'gripY', 'gripZ', 'gripSlabId', 'hp', 'life']);
 
 function unpackInto<T extends object>(target: T, keys: readonly (keyof T)[], vals: unknown): void {
   if (!Array.isArray(vals)) return;
@@ -90,6 +90,10 @@ export interface PackedSnapshot {
   ss: boolean;
   /** When the leviathan rose (null: asleep) */
   bs: number | null;
+  /** Leviathan: damage taken, seconds stalled, driven off */
+  bh: number;
+  bp: number;
+  bd: boolean;
   p: Packed[]; // players, in `start` order
   m: Packed[]; // monsters, in `start` order
   s: Array<[number, ...Packed]>; // [slab index, ...fields] for slabs that moved
@@ -108,6 +112,9 @@ export function packSnapshot(sim: SimulationState, slabIdx: number[], events: Si
     wt: r3(sim.waveTimer),
     ss: sim.startShoreSubmerged,
     bs: sim.bossSince,
+    bh: sim.bossHp,
+    bp: Math.round(sim.bossPause * 1000) / 1000,
+    bd: sim.bossDown,
     p: sim.players.map((p) => pack(p, PLAYER_KEYS)),
     m: sim.monsters.map((m) => pack(m, MONSTER_KEYS)),
     s: slabIdx.map((i) => [i, ...pack(sim.slabs[i], SLAB_KEYS)] as [number, ...Packed]),

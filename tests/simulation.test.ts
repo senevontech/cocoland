@@ -425,7 +425,8 @@ describe('Tall men', () => {
     expect(tallManCount(sim.map)).toBeGreaterThanOrEqual(1);
     expect(tallManCount(sim.map)).toBeLessThanOrEqual(2);
     expect(grin.length).toBe(GRINNER_COUNT);
-    expect(tall.length + grin.length).toBe(sim.monsters.length);
+    // (lake creatures and the legendary beast are separate from the giants)
+    expect(tall.length + grin.length).toBe(sim.monsters.filter((m) => m.kind !== 'fish' && m.kind !== 'beast').length);
   });
 
   it.runIf(TALLMEN_RULES)('falling in the water means swimming, not damage', () => {

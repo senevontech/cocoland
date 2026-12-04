@@ -534,6 +534,9 @@ export class OnlineSession {
     g.waveTimer = s.wt;
     g.startShoreSubmerged = s.ss;
     g.bossSince = s.bs ?? null;
+    g.bossHp = s.bh ?? 0;
+    g.bossPause = s.bp ?? 0;
+    g.bossDown = !!s.bd;
     if (Math.abs(g.elapsed - s.e) > 0.3) g.elapsed = s.e;
     this.snapAt = performance.now();
 

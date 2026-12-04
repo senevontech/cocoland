@@ -1,4 +1,18 @@
 import { SeededRng } from './maps.js';
+import {
+  BAIT_RADIUS,
+  BAIT_TIME,
+  BEAST_HP,
+  BOUNTY,
+  FLARE_STALL,
+  LEVIATHAN_HIT_STALL,
+  LEVIATHAN_HP,
+  TAKEDOWN_DOWN_TIME,
+  TAKEDOWN_WINDOW,
+  TALLMAN_TAKEDOWN_HP,
+  weaponOf,
+  type WeaponSpec,
+} from './weapons.js';
 import type {
   BotDifficulty,
   GameMode,
@@ -215,8 +229,8 @@ export function gateOpen(state: SimulationState, p: PlayerState): boolean {
 
 /** Where the leviathan's sweep line is (null while it sleeps). Pure function of match time. */
 export function bossZAt(state: SimulationState): number | null {
-  if (state.bossSince === null) return null;
-  const t = state.elapsed - state.bossSince - BOSS_RISE_DELAY;
+  if (state.bossSince === null || state.bossDown) return null;
+  const t = state.elapsed - state.bossSince - BOSS_RISE_DELAY - state.bossPause;
   if (t <= 0) return BOSS_START_Z;
   const T = BOSS_ACCEL_TIME;
   const dv = BOSS_SPEED_MAX - BOSS_SPEED_START;
@@ -307,6 +321,8 @@ export interface PlayerInitConfig {
   color: string;
   isBot: boolean;
   botDifficulty?: BotDifficulty;
+  /** Weapon id (shared/weapons.ts); harpoon when omitted */
+  weapon?: string;
 }
 
 export function createInitialSimulation(
@@ -379,11 +395,13 @@ export function createInitialSimulation(
       bounty: 0,
       huntBuff: 0,
       tideHit: -1,
+      weapon: weaponOf(cfg.weapon).id,
+      bossDamage: 0,
       lastProcessedInputSeq: 0,
     };
   });
 
-  const monsters = createMonstersForMap(map);
+  const monsters = [...createMonstersForMap(map), ...createCreatures(map), createBeast(map)];
 
   const timeLimit = computeTimeLimit(mode, map);
 
@@ -407,6 +425,11 @@ export function createInitialSimulation(
     coopSuccess: null,
     endReason: null,
     bossSince: null,
+    bossHp: 0,
+    bossPause: 0,
+    bossStallUntil: 0,
+    bossDown: false,
+    baits: [],
   };
 }
 
@@ -665,7 +688,9 @@ export function stepSimulation(
   // 4. Player-vs-player soft collision & shoves
   resolvePlayerCollisions(state);
   processShoves(state, inputsByPlayerId);
-  processHarpoons(state, inputsByPlayerId);
+  processWeapons(state, inputsByPlayerId);
+  if (state.bossSince !== null && !state.bossDown && state.elapsed < state.bossStallUntil) state.bossPause += dt;
+  if (state.baits.length) state.baits = state.baits.filter((b) => b.until > state.elapsed);
 
   // 5. Update monsters (patrol & water-catch surges)
   updateMonsters(state, dt);
@@ -1639,66 +1664,332 @@ function processShoves(state: SimulationState, inputsByPlayerId: Map<string, Pla
   }
 }
 
-function processHarpoons(state: SimulationState, inputsByPlayerId: Map<string, PlayerInput>): void {
-  for (const thrower of state.players) {
-    if (thrower.status !== 'alive') continue;
-    const input = inputsByPlayerId.get(thrower.id);
-    if (!input?.harpoon || thrower.harpoonCooldown > 0 || thrower.stunTimer > 0) continue;
-    thrower.harpoonCooldown = HARPOON_COOLDOWN;
+/** Can this creature be shot right now? */
+function huntable(m: MonsterState): boolean {
+  if (m.kind === 'serpent') return false;
+  if (m.kind === 'beast') return m.mode !== 'lurking' && m.mode !== 'rising' && m.mode !== 'sinking' && m.mode !== 'stunned';
+  if (m.mode === 'stunned') return m.kind === 'tallman' || m.kind === 'grinner'; // keep hitting a stunned giant to floor it
+  if ((m.kind === 'tallman' || m.kind === 'grinner') && (m.mode === 'grabbing' || m.mode === 'devouring')) return false;
+  return true;
+}
+
+function aimHeight(m: MonsterState): number {
+  if (m.kind === 'tallman') return TALLMAN_HEIGHT * 0.45;
+  if (m.kind === 'grinner') return THREE_LERP(0.6, m.y + GRINNER_SCALE * 2.2, m.rise ?? 0);
+  if (m.kind === 'beast') return 2.5;
+  return Math.max(-0.2, m.y + 0.2);
+}
+
+/** Leviathan in reach of this shot? (it is behind the runners, along -Z) */
+function leviathanInReach(state: SimulationState, p: PlayerState, w: WeaponSpec, fwdZ: number): boolean {
+  const z = bossZAt(state);
+  if (z === null || state.elapsed < (state.bossSince ?? 0) + BOSS_RISE_DELAY * 0.5) return false;
+  const dist = p.z - z;
+  if (dist > w.range + 8) return false;
+  return w.pattern === 'area' || -fwdZ >= Math.min(0.4, w.cone);
+}
+
+function processWeapons(state: SimulationState, inputsByPlayerId: Map<string, PlayerInput>): void {
+  for (const shooter of state.players) {
+    if (shooter.status !== 'alive') continue;
+    const input = inputsByPlayerId.get(shooter.id);
+    if (!input?.harpoon || shooter.harpoonCooldown > 0 || shooter.stunTimer > 0) continue;
+    const w = weaponOf(shooter.weapon);
+    shooter.harpoonCooldown = w.cooldown;
 
     const fwdX = Math.sin(input.yaw);
     const fwdZ = Math.cos(input.yaw);
-    let target: MonsterState | null = null;
+    const ox = shooter.x + fwdX * 0.4;
+    const oy = shooter.y + 1.35;
+    const oz = shooter.z + fwdZ * 0.4;
+    const shot = (tx: number, ty: number, tz: number, monsterId?: string) =>
+      state.events.push({ type: 'harpoon', weapon: w.id, playerId: shooter.id, monsterId, x: ox, y: oy, z: oz, tx, ty, tz });
+
+    if (w.pattern === 'throw') {
+      const half = state.map.lakeWidth * 0.5 - 2;
+      const bx = clamp(shooter.x + fwdX * w.range, -half, half);
+      const bz = clamp(shooter.z + fwdZ * w.range, 4, state.map.courseLength - 4);
+      state.baits.push({ x: bx, z: bz, until: state.elapsed + BAIT_TIME, owner: shooter.id });
+      shot(bx, 0, bz);
+      state.events.push({ type: 'bait', playerId: shooter.id, dir: BAIT_TIME, x: bx, y: 0, z: bz });
+      continue;
+    }
+
+    // Who gets hit
+    const targets: MonsterState[] = [];
+    let best: MonsterState | null = null;
     let bestScore = Infinity;
     for (const m of state.monsters) {
-      if (m.kind === 'serpent' || m.mode === 'stunned') continue;
-      if ((m.kind === 'tallman' || m.kind === 'grinner') && (m.mode === 'grabbing' || m.mode === 'devouring')) continue;
-      const dx = m.x - thrower.x;
-      const dz = m.z - thrower.z;
+      if (!huntable(m)) continue;
+      const dx = m.x - shooter.x;
+      const dz = m.z - shooter.z;
       const d = Math.hypot(dx, dz);
-      if (d > HARPOON_RANGE || d < 0.01) continue;
+      // giants are big: their reach counts toward range
+      const reach = m.kind === 'tallman' || m.kind === 'beast' ? 3 : 0;
+      if (d > w.range + reach || d < 0.01) continue;
       const dot = (dx / d) * fwdX + (dz / d) * fwdZ;
-      // Aim cone, or anything right next to you
-      if (dot < 0.5 && d > 5) continue;
-      const score = d * (2 - dot);
-      if (score < bestScore) {
-        bestScore = score;
-        target = m;
+      if (w.pattern === 'area') targets.push(m);
+      else if (w.pattern === 'cone') {
+        if (dot >= w.cone || d < 3) targets.push(m);
+      } else {
+        // aim cone, or anything right next to you
+        if (dot < w.cone && d > 5) continue;
+        const score = d * (2 - dot);
+        if (score < bestScore) {
+          bestScore = score;
+          best = m;
+        }
       }
     }
+    if (best) targets.push(best);
 
-    if (target) {
-      target.mode = 'stunned';
-      target.actionTimer = HARPOON_STUN;
-      target.targetPlayerId = null;
-      target.jawOpen = 0.6;
-      // Bounty: points, a patch-up, and a hunter's rhythm (faster harpoon) for a while
-      const points = target.kind === 'tallman' ? BOUNTY_TALLMAN : target.kind === 'grinner' ? BOUNTY_GRINNER : BOUNTY_MONSTER;
-      thrower.bounty += points;
-      thrower.health = Math.min(PLAYER_MAX_HEALTH, thrower.health + HUNT_HEAL);
-      thrower.huntBuff = HUNT_BUFF;
-      state.events.push({ type: 'bounty', playerId: thrower.id, monsterId: target.id, dir: points, x: target.x, y: 0, z: target.z });
+    for (const m of targets) {
+      for (let k = 0; k < Math.max(1, w.pattern === 'single' ? w.tracers : 1); k++) shot(m.x, aimHeight(m), m.z, m.id);
+      hitCreature(state, shooter, m, w);
     }
-    state.events.push({
-      type: 'harpoon',
-      playerId: thrower.id,
-      monsterId: target?.id,
-      x: thrower.x + fwdX * 0.4,
-      y: thrower.y + 1.35,
-      z: thrower.z + fwdZ * 0.4,
-      tx: target ? target.x : thrower.x + fwdX * HARPOON_RANGE,
-      ty: target
-        ? target.kind === 'tallman'
-          ? TALLMAN_HEIGHT * 0.45
-          : target.kind === 'grinner'
-            ? THREE_LERP(0.6, target.y + GRINNER_SCALE * 2.2, target.rise ?? 0)
-            : Math.max(-0.2, target.y + 0.2)
-        : 0,
-      tz: target ? target.z : thrower.z + fwdZ * HARPOON_RANGE,
-    });
+    const hitBoss = leviathanInReach(state, shooter, w, fwdZ);
+    if (hitBoss) {
+      const z = bossZAt(state)!;
+      shot(shooter.x, 6, z - 4);
+      hitLeviathan(state, shooter, w);
+    }
+    if (!targets.length && !hitBoss) {
+      // a miss still flies: a flare lights up the sky, the rest splash down ahead
+      if (w.pattern === 'area') shot(shooter.x, 14, shooter.z);
+      else for (let k = 0; k < w.tracers; k++) shot(shooter.x + fwdX * w.range, 0, shooter.z + fwdZ * w.range);
+    }
 
     // The splash and the blood carry. Something far bigger notices.
-    if (serpentWouldSeize(state, thrower, 'harpoon')) serpentSeize(state, thrower);
+    if (serpentWouldSeize(state, shooter, 'harpoon')) serpentSeize(state, shooter);
+  }
+}
+
+function payBounty(state: SimulationState, p: PlayerState, points: number, m: MonsterState | null, heal = true): void {
+  p.bounty += points;
+  if (heal) {
+    p.health = Math.min(PLAYER_MAX_HEALTH, p.health + HUNT_HEAL);
+    p.huntBuff = HUNT_BUFF;
+  }
+  state.events.push({ type: 'bounty', playerId: p.id, monsterId: m?.id, dir: points, x: m?.x ?? p.x, y: 0, z: m?.z ?? p.z });
+}
+
+function hitCreature(state: SimulationState, p: PlayerState, m: MonsterState, w: WeaponSpec): void {
+  if (m.kind === 'fish') {
+    m.mode = 'stunned';
+    m.actionTimer = 25;
+    state.events.push({ type: 'creature', playerId: p.id, monsterId: m.id, x: m.x, y: 0, z: m.z });
+    payBounty(state, p, BOUNTY.creature, m, false);
+    return;
+  }
+  if (m.kind === 'beast') {
+    m.hp = (m.hp ?? 0) + w.damage;
+    // it flinches: a slam being wound up is broken off
+    if (m.mode === 'stalking') {
+      m.mode = 'patrol';
+      m.strikeCooldown = 2.5;
+    }
+    if (m.hp >= BEAST_HP) {
+      m.mode = 'stunned';
+      m.actionTimer = 9999;
+      payBounty(state, p, BOUNTY.beast, m);
+      state.events.push({ type: 'beast_down', playerId: p.id, monsterId: m.id, x: m.x, y: 0, z: m.z });
+    }
+    return;
+  }
+  // tall men, grinners, lake monsters: stun, and enough damage in a short time floors a giant
+  const fresh = m.mode !== 'stunned';
+  m.hp = (m.hp ?? 0) + w.damage;
+  m.mode = 'stunned';
+  m.actionTimer = Math.max(fresh ? 0 : m.actionTimer, w.stun);
+  m.targetPlayerId = null;
+  m.jawOpen = 0.6;
+  const giant = m.kind === 'tallman' || m.kind === 'grinner';
+  if (giant && m.hp >= TALLMAN_TAKEDOWN_HP) {
+    m.hp = 0;
+    m.actionTimer = TAKEDOWN_DOWN_TIME;
+    payBounty(state, p, BOUNTY.takedown, m);
+    state.events.push({ type: 'takedown', playerId: p.id, monsterId: m.id, x: m.x, y: 0, z: m.z });
+    return;
+  }
+  if (fresh) payBounty(state, p, m.kind === 'tallman' ? BOUNTY_TALLMAN : m.kind === 'grinner' ? BOUNTY_GRINNER : BOUNTY_MONSTER, m);
+}
+
+function hitLeviathan(state: SimulationState, p: PlayerState, w: WeaponSpec): void {
+  state.bossHp += w.damage;
+  p.bossDamage += w.damage;
+  state.bossStallUntil = Math.max(state.bossStallUntil, state.elapsed + (w.id === 'flare' ? FLARE_STALL : LEVIATHAN_HIT_STALL));
+  const z = bossZAt(state) ?? 0;
+  state.events.push({ type: 'boss_hit', playerId: p.id, dir: w.damage, x: p.x, y: 0, z });
+  if (state.bossHp >= LEVIATHAN_HP) {
+    state.bossDown = true;
+    // everyone who fought it shares the glory; the final blow earns the most
+    for (const q of state.players) if (q.bossDamage > 0 && q.id !== p.id) payBounty(state, q, BOUNTY.leviathanShare, null, false);
+    payBounty(state, p, BOUNTY.leviathanFinal, null);
+    state.events.push({ type: 'boss_repelled', playerId: p.id, x: 0, y: 0, z });
+  }
+}
+
+// --- Lake creatures and the legendary beast ------------------------------------
+
+const CREATURE_COUNT = 16;
+
+/** Glowing fish shoals in open water beside the routes: quick, harmless bounty. */
+function createCreatures(map: MapDefinition): MonsterState[] {
+  const rng = new SeededRng(map.seed + 515);
+  const lake = map.slabs.filter((s) => s.type !== 'checkpoint');
+  const out: MonsterState[] = [];
+  for (let i = 0; i < CREATURE_COUNT && lake.length; i++) {
+    const s = lake[Math.floor(rng.next() * lake.length)];
+    const side = rng.next() < 0.5 ? -1 : 1;
+    const x = s.x + side * (s.width * 0.5 + rng.range(2.2, 3.6));
+    const z = s.z + rng.range(-1.5, 1.5);
+    out.push({
+      id: `fish-${i}`, kind: 'fish', homeX: x, homeZ: z, x, y: -0.25, z, yaw: 0,
+      patrolRadiusX: rng.range(1.2, 2.2), patrolRadiusZ: rng.range(0.8, 1.6), patrolSpeed: rng.range(0.9, 1.5),
+      patrolPhase: rng.range(0, Math.PI * 2), mode: 'patrol', targetPlayerId: null, actionTimer: 0, jawOpen: 0,
+      strikeX: x, strikeY: 0, strikeZ: z, strikeWindup: 0, strikeCooldown: 0,
+    });
+  }
+  return out;
+}
+
+function updateCreature(state: SimulationState, m: MonsterState, dt: number): void {
+  if (m.mode === 'stunned') {
+    m.actionTimer -= dt;
+    m.y = THREE_LERP(m.y, -2.5, Math.min(1, dt * 1.5));
+    if (m.actionTimer <= 0) {
+      // a new shoal turns up somewhere else
+      const lake = state.map.slabs;
+      const s = lake[Math.floor(hash01(state.tick * 0.17 + m.patrolPhase * 13.1) * lake.length)];
+      m.homeX = s.x + (hash01(state.tick + 3.3) < 0.5 ? -1 : 1) * (s.width * 0.5 + 2.8);
+      m.homeZ = s.z;
+      m.mode = 'patrol';
+    }
+    return;
+  }
+  m.patrolPhase += dt * m.patrolSpeed;
+  const px = m.x;
+  const pz = m.z;
+  m.x = m.homeX + Math.cos(m.patrolPhase) * m.patrolRadiusX;
+  m.z = m.homeZ + Math.sin(m.patrolPhase) * m.patrolRadiusZ;
+  m.y = THREE_LERP(m.y, -0.25, Math.min(1, dt * 2));
+  if (Math.abs(m.x - px) + Math.abs(m.z - pz) > 1e-4) m.yaw = Math.atan2(m.x - px, m.z - pz);
+}
+
+const BEAST_LIFE = 95;
+const BEAST_SLAM_RADIUS = 3.4;
+const BEAST_WINDUP = 1.6;
+
+/** One legendary beast per match: it surfaces partway through, near the leaders. */
+function createBeast(map: MapDefinition): MonsterState {
+  const rise = 65 + hash01(map.seed * 0.71) * 35;
+  return {
+    id: 'beast', kind: 'beast', homeX: 0, homeZ: map.courseLength * 0.5, x: 0, y: -12, z: map.courseLength * 0.5, yaw: 0,
+    patrolRadiusX: 0, patrolRadiusZ: 0, patrolSpeed: 0, patrolPhase: 0, mode: 'lurking', targetPlayerId: null,
+    actionTimer: rise, jawOpen: 0, strikeX: 0, strikeY: 0, strikeZ: 0, strikeWindup: BEAST_WINDUP, strikeCooldown: 5,
+    hp: 0, life: BEAST_LIFE,
+  };
+}
+
+function updateBeast(state: SimulationState, m: MonsterState, dt: number, canAct: boolean): void {
+  const leader = state.players
+    .filter((p) => p.status === 'alive')
+    .sort((a, b) => b.z - a.z)[0];
+  switch (m.mode) {
+    case 'lurking':
+      if (!canAct) return;
+      m.actionTimer -= dt;
+      if (m.actionTimer <= 0 && leader) {
+        const side = hash01(state.tick * 0.013) < 0.5 ? -1 : 1;
+        const half = state.map.lakeWidth * 0.5 - 6;
+        m.x = clamp(leader.x + side * 12, -half, half);
+        m.z = clamp(leader.z + 10, 8, state.map.courseLength - 8);
+        m.mode = 'rising';
+        m.actionTimer = 2.5;
+        state.events.push({ type: 'beast_rise', monsterId: m.id, x: m.x, y: 0, z: m.z });
+      } else if (m.actionTimer <= 0) {
+        m.actionTimer = 5;
+      }
+      return;
+    case 'rising':
+      m.actionTimer -= dt;
+      m.y = THREE_LERP(m.y, 0, Math.min(1, dt * 1.8));
+      if (m.actionTimer <= 0) {
+        m.mode = 'patrol';
+        m.strikeCooldown = 4;
+      }
+      return;
+    case 'sinking':
+    case 'stunned':
+      // gone under: slain, or tired of the hunt
+      m.y = THREE_LERP(m.y, -12, Math.min(1, dt * 0.8));
+      return;
+    case 'stalking': {
+      m.actionTimer -= dt;
+      turnToward(m, Math.atan2(m.strikeX - m.x, m.strikeZ - m.z), dt * 4);
+      if (m.actionTimer <= 0) {
+        // the slam: everyone near the mark is thrown off their feet
+        for (const p of state.players) {
+          if (p.status !== 'alive' || p.swimming) continue;
+          const dx = p.x - m.strikeX;
+          const dz = p.z - m.strikeZ;
+          const d = Math.hypot(dx, dz);
+          if (d > BEAST_SLAM_RADIUS || p.y > m.strikeY + 1.4) continue;
+          const nx = d > 0.05 ? dx / d : 1;
+          const nz = d > 0.05 ? dz / d : 0;
+          p.vx += nx * 8;
+          p.vz += nz * 8;
+          p.vy = Math.max(p.vy, 6);
+          p.grounded = false;
+          p.standingSlabId = null;
+          p.stunTimer = Math.max(p.stunTimer, 0.5);
+          state.events.push({ type: 'monster_hit', monsterId: m.id, targetId: p.id, playerId: p.id, dir: 0, x: p.x, y: p.y, z: p.z });
+        }
+        state.events.push({ type: 'monster_strike', monsterId: m.id, x: m.strikeX, y: m.strikeY, z: m.strikeZ });
+        m.mode = 'patrol';
+        m.strikeCooldown = 6;
+      }
+      return;
+    }
+    default: {
+      m.life = (m.life ?? BEAST_LIFE) - dt;
+      if (m.life <= 0) {
+        m.mode = 'sinking';
+        return;
+      }
+      if (!leader) return;
+      // keep pace beside the leaders, out in the water
+      const half = state.map.lakeWidth * 0.5 - 6;
+      const side = m.x >= leader.x ? 1 : -1;
+      const tx = clamp(leader.x + side * 11, -half, half);
+      const tz = clamp(leader.z + 3, 8, state.map.courseLength - 8);
+      const dx = tx - m.x;
+      const dz = tz - m.z;
+      const d = Math.hypot(dx, dz);
+      if (d > 0.5) {
+        const sp = Math.min(d, (d > 20 ? 14 : 6) * dt);
+        m.x += (dx / d) * sp;
+        m.z += (dz / d) * sp;
+        turnToward(m, Math.atan2(dx, dz), dt * 2);
+      }
+      if (!canAct) return;
+      m.strikeCooldown -= dt;
+      if (m.strikeCooldown <= 0) {
+        // mark someone standing on a slab within reach
+        const victim = state.players.find(
+          (p) => p.status === 'alive' && p.grounded && !p.swimming && Math.hypot(p.x - m.x, p.z - m.z) < 22
+        );
+        if (victim) {
+          m.mode = 'stalking';
+          m.actionTimer = BEAST_WINDUP;
+          m.strikeWindup = BEAST_WINDUP;
+          m.strikeX = victim.x;
+          m.strikeY = victim.y;
+          m.strikeZ = victim.z;
+          m.targetPlayerId = victim.id;
+        } else m.strikeCooldown = 1.5;
+      }
+    }
   }
 }
 
@@ -1792,6 +2083,15 @@ function updateMonsters(state: SimulationState, dt: number): void {
       updateSerpent(state, m, dt, canStrike);
       continue;
     }
+    if (m.kind === 'fish') {
+      updateCreature(state, m, dt);
+      continue;
+    }
+    if (m.kind === 'beast') {
+      updateBeast(state, m, dt, canStrike);
+      continue;
+    }
+    if (m.hp) m.hp = Math.max(0, m.hp - dt * (TALLMAN_TAKEDOWN_HP / TAKEDOWN_WINDOW));
     if (m.kind === 'tallman') {
       updateTallMan(state, m, dt, canStrike);
       continue;
@@ -2319,6 +2619,25 @@ function tallManGrab(state: SimulationState, m: MonsterState, prey: PlayerState)
 
 function updateTallMan(state: SimulationState, m: MonsterState, dt: number, canAct: boolean): void {
   m.y = 0;
+  // Bait in the water nearby: nothing smells better. Wade over and stay there while it lasts.
+  if (canAct && state.baits.length && (m.mode === 'patrol' || m.mode === 'hunting' || m.mode === 'staring')) {
+    let bait: { x: number; z: number } | null = null;
+    let bestD = BAIT_RADIUS;
+    for (const b of state.baits) {
+      const d = Math.hypot(b.x - m.x, b.z - m.z);
+      if (d < bestD) {
+        bestD = d;
+        bait = b;
+      }
+    }
+    if (bait) {
+      m.mode = 'patrol';
+      m.targetPlayerId = null;
+      m.actionTimer = 0;
+      stepTallMan(m, bait.x, bait.z, bestD > 6 ? TALLMAN_WALK_SPEED * 3 : 0.5, TALLMAN_TURN_HUNT, dt);
+      return;
+    }
+  }
   const prey = m.targetPlayerId ? state.players.find((p) => p.id === m.targetPlayerId) ?? null : null;
 
   // Anyone in the water within sight? Drop everything and go.
