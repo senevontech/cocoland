@@ -29,9 +29,13 @@ class ModelKitAsset {
         .loadAsync(this.url)
         .then((gltf) => {
           const meshes = new Map<string, THREE.Mesh>();
+          gltf.scene.updateMatrixWorld(true); // node placement matters for the map's plant copies
           gltf.scene.traverse((o) => {
             const m = o as THREE.Mesh;
-            if (m.isMesh) meshes.set(m.name, m);
+            if (!m.isMesh) return;
+            // the map ships without normals (smaller file): rebuild them once, smooth (shared geometry: once)
+            if (!m.geometry.attributes.normal) m.geometry.computeVertexNormals();
+            meshes.set(m.name, m);
           });
           for (const name of this.required) {
             if (!meshes.has(name)) throw new Error(`${this.url} is missing ${name}`);

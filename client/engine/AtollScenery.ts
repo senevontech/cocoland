@@ -1,10 +1,58 @@
 import * as THREE from 'three';
 import { AtollScenery, type ModelKit } from './EnvAssets';
+import { getTerrainMaterial } from './TerrainMaterial';
+import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 
 /**
- * The world around Coco Atoll's lagoon from coco-atoll.glb: jungle cliffs and hills in 72 m chunks (each one
- * draw call, frustum culled, vertex coloured, no textures), waterfalls with a scrolling stripe texture, and a
- * ring of distant islands + volcano that travels with the camera just inside the fog, drawn unlit.
+ * Terrain chunks with their plants merged in, built once per loaded kit and reused by every match.
+ * coco-atoll.glb stores each palm / tree / bush / boulder shape once and places copies as nodes named
+ * F_<i>_<j>_<n> (chunk i, j): merging them here keeps the download small and the draw calls at one per chunk.
+ */
+const chunkCache = new WeakMap<ModelKit, THREE.BufferGeometry[]>();
+
+function buildChunks(kit: ModelKit): THREE.BufferGeometry[] {
+  const cached = chunkCache.get(kit);
+  if (cached) return cached;
+  const parts = new Map<string, THREE.BufferGeometry[]>();
+  const add = (key: string, g: THREE.BufferGeometry) => {
+    if (!parts.has(key)) parts.set(key, []);
+    parts.get(key)!.push(g);
+  };
+  for (const [name, mesh] of kit.meshes) {
+    let key: string | null = null;
+    if (name.startsWith('Terrain_')) key = name.slice('Terrain_'.length);
+    else {
+      const m = /^F_(\d+)_(\d+)_/.exec(name);
+      if (m) key = `${m[1]}_${m[2]}`;
+    }
+    if (!key) continue;
+    const g = mesh.geometry.clone();
+    g.applyMatrix4(mesh.matrixWorld);
+    add(key, g);
+  }
+  const out: THREE.BufferGeometry[] = [];
+  for (const list of parts.values()) {
+    const merged = list.length === 1 ? list[0] : mergeGeometries(list, false);
+    if (!merged) {
+      // attribute mismatch: fall back to separate meshes rather than dropping the chunk
+      for (const g of list) {
+        g.computeBoundingSphere();
+        out.push(g);
+      }
+      continue;
+    }
+    if (list.length > 1) for (const g of list) g.dispose();
+    merged.computeBoundingSphere();
+    out.push(merged);
+  }
+  chunkCache.set(kit, out);
+  return out;
+}
+
+/**
+ * The world around Coco Atoll's lagoon from coco-atoll.glb: sculpted cliffs, jungle and hills in 72 m chunks
+ * (one draw call each, frustum culled) drawn with the shared PBR TerrainMaterial, waterfalls with a scrolling
+ * stripe texture, and a ring of distant islands + volcano that travels with the camera inside the fog, unlit.
  */
 export class AtollSceneryRenderer {
   public readonly root = new THREE.Group();
@@ -17,21 +65,18 @@ export class AtollSceneryRenderer {
     private readonly fogFar: number,
     highQuality: boolean
   ) {
-    const ground = highQuality
-      ? new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.95, metalness: 0 })
-      : new THREE.MeshLambertMaterial({ vertexColors: true });
-    this.disposables.push(ground);
+    // shared with the islands (never disposed here: the next match reuses the compiled program)
+    const ground = getTerrainMaterial(highQuality);
     this.unsubscribe = AtollScenery.onReady((kit) => this.build(kit, ground));
   }
 
   private build(kit: ModelKit, ground: THREE.Material): void {
-    for (const [name, src] of kit.meshes) {
-      if (name.startsWith('Terrain_')) {
-        const m = new THREE.Mesh(src.geometry, ground);
-        m.matrixAutoUpdate = false; // static: never recompute its matrix
-        m.updateMatrix();
-        this.root.add(m);
-      }
+    for (const geo of buildChunks(kit)) {
+      const m = new THREE.Mesh(geo, ground);
+      m.matrixAutoUpdate = false; // static: never recompute its matrix
+      m.updateMatrix();
+      m.receiveShadow = true;
+      this.root.add(m);
     }
 
     const falls = kit.get('Waterfalls');

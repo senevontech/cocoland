@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import type { GameMode, MapDefinition, SlabDefinition, SlabRuntimeState } from '@shared/types';
 import { IslandKit, type IslandPiece, type ModelKit } from './EnvAssets';
+import { getTerrainMaterial } from './TerrainMaterial';
 
 /** Which island-kit piece stands in for a slab, and how its height is scaled. */
 interface Placement {
@@ -45,7 +46,8 @@ function pieceFor(def: SlabDefinition): IslandPiece {
  */
 export class IslandRenderer {
   public readonly root = new THREE.Group();
-  private readonly material: THREE.MeshStandardMaterial | THREE.MeshLambertMaterial;
+  /** The shared PBR terrain material (rock / sand / grass picked by the vertex colour) */
+  private readonly material: THREE.Material;
   private readonly runeMat = new THREE.MeshBasicMaterial({ color: '#ffffff', toneMapped: false });
   private readonly batches = new Map<IslandPiece, Batch>();
   private runes: THREE.InstancedMesh | null = null;
@@ -67,10 +69,8 @@ export class IslandRenderer {
     private readonly finishShore: THREE.Group,
     private readonly highQuality: boolean
   ) {
-    this.material = highQuality
-      ? new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.88, metalness: 0 })
-      : new THREE.MeshLambertMaterial({ vertexColors: true });
-    this.disposables.push(this.material, this.runeMat);
+    this.material = getTerrainMaterial(highQuality);
+    this.disposables.push(this.runeMat);
     map.slabs.forEach((def, slabIndex) => {
       const piece = pieceFor(def);
       const pl: Placement = {

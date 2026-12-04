@@ -1,0 +1,6 @@
+Coco Atoll terrain textures - all CC0 (public domain) from Poly Haven, https://polyhaven.com
+  rock_c.webp / rock_n.webp    "Cliff Side"        https://polyhaven.com/a/cliff_side
+  sand_c.webp / sand_n.webp    "Aerial Beach 01"   https://polyhaven.com/a/aerial_beach_01
+  grass_c.webp / grass_n.webp  "Sparse Grass"      https://polyhaven.com/a/sparse_grass
+Downscaled from the 1K JPGs (colour + OpenGL normal) to WebP; rock colour 1024 px, the rest 512 px.
+Blended in game by client/engine/TerrainMaterial.ts.
