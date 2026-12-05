@@ -4,9 +4,10 @@ import type {
   PlayerState,
   SimulationState,
 } from './types.js';
-import { bossZAt, gateOpen, gustAt, HARPOON_RANGE, relicsRequired, tideAt, ventPhaseAt, VENT_ERUPT_TIME } from './simulation.js';
+import { bossZAt, creatureHitShape, gateOpen, gustAt, relicsRequired, tideAt, ventPhaseAt, VENT_ERUPT_TIME } from './simulation.js';
 import type { SlabDefinition } from './types.js';
 import { getBotNav } from './botNav.js';
+import { weaponOf } from './weapons.js';
 
 /** How human each skill level is */
 const SKILL: Record<BotDifficulty, {
@@ -109,14 +110,28 @@ export class BotController {
     }
     this.chooseGoal(state, bot, mem);
 
-    // Hunted by a tall man: put a harpoon in him (bounty, heal, and he stops for a while)
+    // Use the weapon: on a giant hunting us, on the beast marking us, on the leviathan at our heels
     if (bot.harpoonCooldown <= 0 && bot.stunTimer <= 0) {
+      const w = weaponOf(bot.weapon);
+      // bots aim at the middle of the body, like a player putting the crosshair on it
+      const fire = (x: number, y: number, z: number): PlayerInput => ({
+        seq: mem.seq, moveX: 0, moveZ: 0, yaw: Math.atan2(x - bot.x, z - bot.z), jump: false, sprint: false, shove: false, harpoon: true,
+        aim: [x, y, z],
+      });
       for (const m of state.monsters) {
-        if ((m.kind !== 'tallman' && m.kind !== 'grinner') || m.targetPlayerId !== bot.id || (m.mode !== 'hunting' && m.mode !== 'grabbing')) continue;
-        if (Math.hypot(m.x - bot.x, m.z - bot.z) > HARPOON_RANGE * 0.9) continue;
+        const d = Math.hypot(m.x - bot.x, m.z - bot.z);
+        const giantOnUs = (m.kind === 'tallman' || m.kind === 'grinner') && m.targetPlayerId === bot.id && (m.mode === 'hunting' || m.mode === 'grabbing');
+        const beastOnUs = m.kind === 'beast' && m.mode === 'stalking' && m.targetPlayerId === bot.id;
+        if (!giantOnUs && !beastOnUs) continue;
+        if (d > (w.pattern === 'throw' ? w.range * 2 : w.range * 0.9)) continue;
         if (Math.random() < skill.harpoon) {
-          return { seq: mem.seq, moveX: 0, moveZ: 0, yaw: Math.atan2(m.x - bot.x, m.z - bot.z), jump: false, sprint: false, shove: false, harpoon: true };
+          const s = creatureHitShape(m);
+          return fire(m.x, (s.y0 + s.y1) * 0.5, m.z);
         }
+      }
+      const bz = bossZAt(state);
+      if (bz !== null && bot.z - bz < Math.min(14, w.range) && w.pattern !== 'throw' && Math.random() < skill.harpoon * 0.5) {
+        return fire(bot.x, 6, bz - 4);
       }
     }
 

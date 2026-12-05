@@ -21,6 +21,10 @@ export interface RoomMe {
   userId: string | null;
   name: string;
   color: string;
+  /** Hunting weapon brought into the match */
+  weapon?: string;
+  /** Player level (which weapons they carry) */
+  level?: number;
 }
 
 export interface RoomPeer {
@@ -29,6 +33,8 @@ export interface RoomPeer {
   name: string;
   color: string;
   isHost: boolean;
+  weapon: string;
+  level: number;
 }
 
 export interface RoomEvents {
@@ -193,6 +199,8 @@ export class RoomChannel {
         name: clip(p.name, 16) || 'Explorer',
         color: HEX.test(String(p.color)) ? String(p.color) : '#678dc9',
         isHost: p.host === true,
+        weapon: clip(p.weapon, 16) || 'harpoon',
+        level: Math.max(1, Math.min(99, Math.floor(Number(p.level) || 1))),
         at: Number(p.at) || 0,
         meta: p.meta,
       });
@@ -202,7 +210,7 @@ export class RoomChannel {
     all.sort((a, b) => Number(b.isHost) - Number(a.isHost) || a.at - b.at || a.clientId.localeCompare(b.clientId));
     const seated = all.slice(0, SEATS);
     if (this.isHost) for (const extra of all.slice(SEATS)) this.send({ t: 'room-full', to: extra.clientId });
-    this.peers = seated.map(({ clientId, userId, name, color, isHost }) => ({ clientId, userId, name, color, isHost }));
+    this.peers = seated.map(({ clientId, userId, name, color, isHost, weapon, level }) => ({ clientId, userId, name, color, isHost, weapon, level }));
 
     if (this.isHost) {
       // read each seated guest's input; drop channels of guests who left

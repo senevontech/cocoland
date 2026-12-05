@@ -14,8 +14,12 @@ import { isTouchDevice, TouchControls } from './game/TouchControls';
 import { UIManager } from './ui/UIManager';
 import { HudContrast } from './engine/HudContrast';
 import { account, initAccount } from './net/account';
-import type { SimulationState } from '@shared/types';
-import { HARPOON_COOLDOWN, SHOVE_COOLDOWN } from '@shared/simulation';
+import { progress } from './progress/profile';
+import { matchTracker } from './progress/match';
+import { fetchDailyBoard, initCloudSync, submitDaily } from './progress/cloud';
+import type { PlayerState, SimulationState } from '@shared/types';
+import { SHOVE_COOLDOWN } from '@shared/simulation';
+import { MAG_SIZE, RELOAD_TIME, unlockedWeapons, weaponOf } from '@shared/weapons';
 
 const viewport = document.getElementById('viewport')!;
 const uiRoot = document.getElementById('ui-root')!;
@@ -123,15 +127,24 @@ function setupOrientationGuard(): void {
   if (touchMode) window.addEventListener('touchend', () => enterMobileFullscreen(), { once: true, passive: true });
 }
 
+/** The local player's latest state (its final one is needed when the match ends) */
+let lastLocal: PlayerState | undefined;
+let lastLocalId: string | null = null;
+
 function hudUpdate(state: SimulationState, localId: string, scoreboardOpen: boolean): void {
+  lastLocalId = localId;
+  lastLocal = state.players.find((p) => p.id === localId);
   ui.updateHud(state, localId, scoreboardOpen, engine.cameraController.pointerLocked);
+  ui.setAiming(engine.cameraController.aiming && lastLocal?.status === 'alive');
   if (touchControls) {
     const local = state.players.find((p) => p.id === localId);
     touchControls.updateStatus(
       local ? local.shoveCooldown / SHOVE_COOLDOWN : 0,
       state.mode !== 'coop',
       !local || local.status === 'eliminated' || local.status === 'finished',
-      local ? local.harpoonCooldown / HARPOON_COOLDOWN : 0
+      // the button's ring empties as the magazine does, and fills back up while reloading
+      local ? (local.reloadTimer > 0 ? local.reloadTimer / RELOAD_TIME : 1 - local.ammo / MAG_SIZE) : 0,
+      local ? weaponOf(local.weapon).name : undefined
     );
   }
 }
@@ -170,6 +183,8 @@ function stopActiveMatches(): void {
 }
 
 function startOffline(opts: LocalMatchOptions): void {
+  // you carry every weapon you've unlocked; the loadout picks the one in hand at the start
+  opts = { ...opts, arsenal: unlockedWeapons(progress.level) };
   // Grab the mouse first, while the Start click still counts as a user gesture: building the match scene
   // below can take long enough on slow machines that the browser would refuse the lock afterwards.
   engine.requestPointerLock();
@@ -177,11 +192,20 @@ function startOffline(opts: LocalMatchOptions): void {
   menuBackdropActive = false;
   lastOfflineOpts = opts;
   ui.showHud();
+  matchTracker.start({ mapId: opts.mapId, mode: opts.mode, daily: opts.daily });
   localSession = new LocalSession(engine, opts, {
     onHudUpdate: hudUpdate,
     onBanner: (text, tone, ms) => ui.showBanner(text, tone, ms),
+    onEvents: (events, localId) => matchTracker.onEvents(events, localId),
     onMatchEnd: (winnerId, coopSuccess, reason, rankings) => {
-      ui.showResults(winnerId, coopSuccess, reason, rankings, null);
+      const summary = matchTracker.finish(rankings, lastLocal, lastLocalId);
+      ui.showResults(winnerId, coopSuccess, reason, rankings, null, summary);
+      if (opts.daily) {
+        const day = opts.daily;
+        void submitDaily(day, rankings, lastLocalId)
+          .then(() => fetchDailyBoard(day))
+          .then((rows) => ui.showDailyBoard(rows));
+      }
     },
   });
   localSession.start();
@@ -210,6 +234,8 @@ const ui = new UIManager(uiRoot, {
   onQuickPlay: (name, color) => {
     SoundEngine.unlock();
     lastQuickPlay = { name, color };
+    online().weapon = progress.weapon;
+    online().level = progress.level;
     online().quickPlay(account.state.userId, name, color);
   },
 
@@ -217,11 +243,15 @@ const ui = new UIManager(uiRoot, {
 
   onCreateRoom: (opts) => {
     SoundEngine.unlock();
+    online().weapon = progress.weapon;
+    online().level = progress.level;
     online().createRoom({ ...opts, userId: account.state.userId });
   },
 
   onJoinRoom: (code, name, color) => {
     SoundEngine.unlock();
+    online().weapon = progress.weapon;
+    online().level = progress.level;
     online().joinRoom(code, account.state.userId, name, color);
   },
 
@@ -279,6 +309,19 @@ const ui = new UIManager(uiRoot, {
   },
 });
 
+engine.onLocalShot = (hit) => ui.flashHit(hit);
+// Pulling the trigger while the weapon reloads: say so, instead of doing nothing
+const triedToFire = () => {
+  if (ui.currentScreen === 'hud' && lastLocal?.status === 'alive' && lastLocal.reloadTimer > 0.05) ui.flashReload();
+};
+window.addEventListener('keydown', (e) => {
+  if ((e.code === 'KeyQ' || e.code === 'KeyF') && !e.repeat) triedToFire();
+});
+engine.renderer.domElement.addEventListener('mousedown', (e) => {
+  // left click fires while aiming (right button held)
+  if (e.button === 0 && engine.cameraController.aiming) triedToFire();
+});
+
 engine.onAfterRender = (renderer) => {
   if (ui.currentScreen !== 'hud') return;
   const luma = hudContrast.sample(renderer, performance.now());
@@ -322,7 +365,8 @@ function online(): OnlineSession {
       ui.setLocalPlayerId(onlineSession?.localPlayerId ?? null);
       ui.showQueue(queue);
     },
-    onMatchStart: () => {
+    onMatchStart: (map, mode) => {
+      matchTracker.start({ mapId: map.id, mode });
       if (localSession) {
         localSession.stop();
         localSession = null;
@@ -333,14 +377,29 @@ function online(): OnlineSession {
     },
     onHudUpdate: hudUpdate,
     onBanner: (text, tone, ms) => ui.showBanner(text, tone, ms),
+    onEvents: (events, localId) => matchTracker.onEvents(events, localId),
     onMatchEnd: (winnerId, coopSuccess, reason, rankings) => {
-      ui.showResults(winnerId, coopSuccess, reason, rankings, onlineSession?.isQueue ? 'mm' : 'room');
+      const summary = matchTracker.finish(rankings, lastLocal, lastLocalId);
+      ui.showResults(winnerId, coopSuccess, reason, rankings, onlineSession?.isQueue ? 'mm' : 'room', summary);
     },
   });
   return onlineSession;
 }
 
+// R: instant retry of an offline match (mid-run or from the results), same course and settings
+window.addEventListener('keydown', (e) => {
+  if (e.code !== 'KeyR' || e.repeat || !lastOfflineOpts) return;
+  const target = e.target as HTMLElement | null;
+  if (target && (target.tagName === 'INPUT' || target.tagName === 'SELECT' || target.isContentEditable)) return;
+  const offlineMatch = !!localSession && (ui.currentScreen === 'hud' || ui.currentScreen === 'results');
+  const offlineResults = ui.currentScreen === 'results' && !onlineSession?.getLobby() && !onlineSession?.isQueue;
+  if (!offlineMatch && !offlineResults) return;
+  SoundEngine.unlock();
+  startOffline(lastOfflineOpts);
+});
+
 // Sign-in: swap a #senevon_code from games.senevon.in for a session, or restore a stored one
 void initAccount();
+initCloudSync();
 
 loadMenuBackdrop();

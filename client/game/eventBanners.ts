@@ -11,6 +11,12 @@ export function bannerForEvent(ev: SimEvent, localId: string | null): [string, B
       return [ev.playerId === localId ? 'GATE OPEN · THE LEVIATHAN WAKES' : 'THE LEVIATHAN WAKES · RUN!', 'danger', 2600];
     case 'tide_warn':
       return [`TIDAL WAVE ${ev.dir && ev.dir > 0 ? '→' : '←'} JUMP IT!`, 'danger', 2000];
+    case 'beast_rise':
+      return ['A LEGENDARY BEAST SURFACES · HUNT IT!', 'danger', 2600];
+    case 'beast_down':
+      return [ev.playerId === localId ? 'YOU SLEW THE BEAST · +300' : 'THE BEAST IS SLAIN', 'success', 2600];
+    case 'boss_repelled':
+      return [ev.playerId === localId ? 'YOU DROVE OFF THE LEVIATHAN · +150' : 'THE LEVIATHAN IS DRIVEN OFF', 'success', 2600];
     default:
       break;
   }
@@ -47,7 +53,15 @@ export function bannerForEvent(ev: SimEvent, localId: string | null): [string, B
     case 'whirl_drown':
       return ['DRAGGED UNDER BY THE WHIRLPOOL', 'danger', 1800];
     case 'bounty':
-      return [`BOUNTY +${ev.dir ?? 0} · HEALED`, 'success', 1600];
+      return ev.dir && ev.dir >= 10 ? [`BOUNTY +${ev.dir}`, 'success', 1400] : null;
+    case 'takedown':
+      return ['TAKEDOWN! · +100', 'success', 2000];
+    case 'creature':
+      return ['CATCH +5', 'success', 900];
+    case 'close_call':
+      return [ev.dir === 1 ? 'CLOSE CALL · WAVE JUMPED +5' : ev.dir === 2 ? 'CLOSE CALL · GOT AWAY +5' : 'CLOSE CALL · DODGED +5', 'success', 1300];
+    case 'combo':
+      return [`COMBO ×${ev.dir} · BONUS`, 'success', 1500];
     default:
       return null;
   }

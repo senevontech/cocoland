@@ -1,3 +1,5 @@
+import { weaponOf } from '@shared/weapons';
+import { makeWeaponModel } from './WeaponModels';
 import * as THREE from 'three';
 import type { PlayerState } from '@shared/types';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
@@ -356,6 +358,11 @@ export class AvatarMesh {
 
   private animPhase = 0;
   private isFirstPersonLocal = false;
+  /** The hunting weapon carried at the right side, pointing where the player faces */
+  private weapon: THREE.Group | null = null;
+  private weaponId = '';
+  /** Recoil: 1 right after a shot, springs back to 0 */
+  private kick = 0;
   private time = Math.random() * 10;
   private wasGrounded = true;
   private lastVy = 0;
@@ -766,6 +773,7 @@ export class AvatarMesh {
 
   public setFirstPersonLocal(isFirstPerson: boolean): void {
     this.isFirstPersonLocal = isFirstPerson;
+    if (this.weapon) this.weapon.visible = !isFirstPerson;
     this.torsoMesh.visible = !isFirstPerson;
     this.face.visible = !isFirstPerson;
     this.leftLeg.visible = !isFirstPerson;
@@ -776,6 +784,31 @@ export class AvatarMesh {
       }
     });
     this.nameplate.visible = false;
+  }
+
+  /** Give this avatar a weapon to carry (id from shared/weapons.ts) */
+  public setWeapon(id: string | undefined): void {
+    const want = id ?? 'harpoon';
+    if (want === this.weaponId) return;
+    if (this.weapon) this.group.remove(this.weapon);
+    this.weaponId = want;
+    this.weapon = makeWeaponModel(weaponOf(want).id);
+    this.weapon.scale.setScalar(0.85);
+    this.weapon.position.set(0.3, 0.78, 0.18);
+    this.group.add(this.weapon);
+  }
+
+  /** Kick the weapon back (a shot was fired) */
+  public fireKick(): void {
+    this.kick = 1;
+  }
+
+  /** World position of the weapon's barrel tip; false if no weapon is shown */
+  public muzzleWorld(out: THREE.Vector3): boolean {
+    const m = this.weapon?.getObjectByName('muzzle');
+    if (!m || !this.weapon?.visible || !this.group.visible) return false;
+    m.getWorldPosition(out);
+    return true;
   }
 
   public updateFromState(state: PlayerState, dt: number, isLocal: boolean): void {
@@ -789,6 +822,15 @@ export class AvatarMesh {
 
     this.group.position.set(state.x, state.y, state.z);
     this.group.rotation.y = state.yaw;
+
+    if (this.weapon) {
+      this.kick = Math.max(0, this.kick - dt * 6);
+      this.weapon.visible = state.status === 'alive' && !this.isFirstPersonLocal;
+      // held up out of the water while swimming
+      const y = state.swimming ? 1.05 : 0.78 + Math.sin(this.time * 2.4) * 0.01;
+      this.weapon.position.set(0.3, y, 0.18 - this.kick * 0.14);
+      this.weapon.rotation.x = -this.kick * 0.45;
+    }
 
     // --- Squash & stretch -----------------------------------------------------------
     if (state.grounded && !this.wasGrounded) {

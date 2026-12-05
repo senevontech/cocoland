@@ -20,6 +20,12 @@ export const touchState = {
   shoveQueued: false,
   harpoonQueued: false,
   scoreboard: false,
+  /** AIM button toggled on: over-the-shoulder view, crosshair, precise shots */
+  aiming: false,
+  /** Weapon button held down */
+  fireHeld: false,
+  /** Swap button taps not yet read (steps through the weapons you carry) */
+  weaponStep: 0,
 };
 
 export function vibrate(pattern: number | number[]): void {
@@ -75,6 +81,8 @@ export class TouchControls {
       <div class="touch-buttons" data-hz="br">
         <button class="tbtn tbtn-shove tbtn-harpoon" data-btn="harpoon">${ICON('<path d="M4 20L18 6M13 5h6v6M9 15l-3-1M9 15l1 3"/>')}<span>HARPOON</span></button>
         <button class="tbtn tbtn-shove" data-btn="shove">${ICON('<path d="M4 12h12M12 6l6 6-6 6"/>')}<span>SHOVE</span></button>
+        <button class="tbtn tbtn-swap" data-btn="swap">${ICON('<path d="M4 8h13l-3-3M20 16H7l3 3"/>')}<span>SWAP</span></button>
+        <button class="tbtn tbtn-aim" data-btn="aim">${ICON('<circle cx="12" cy="12" r="7"/><path d="M12 2v5M12 17v5M2 12h5M17 12h5"/>')}<span>AIM</span></button>
         <button class="tbtn tbtn-sprint" data-btn="sprint">${ICON('<path d="M6 6l6 6-6 6M13 6l6 6-6 6"/>')}<span>RUN</span></button>
         <button class="tbtn tbtn-jump" data-btn="jump">${ICON('<path d="M5 15l7-7 7 7"/>')}<span>JUMP</span></button>
       </div>
@@ -115,6 +123,9 @@ export class TouchControls {
     this.lookId = null;
     touchState.jumpHeld = false;
     touchState.scoreboard = false;
+    touchState.aiming = false;
+    touchState.fireHeld = false;
+    this.root.querySelector('[data-btn="aim"]')?.classList.remove('on');
     this.root.style.display = 'none';
   }
 
@@ -131,7 +142,7 @@ export class TouchControls {
   }
 
   /** Per-frame HUD refresh for cooldown fill / contextual buttons. */
-  public updateStatus(shoveCooldownFrac: number, shoveEnabled: boolean, spectating: boolean, harpoonCooldownFrac = 0): void {
+  public updateStatus(shoveCooldownFrac: number, shoveEnabled: boolean, spectating: boolean, harpoonCooldownFrac = 0, weaponName?: string): void {
     if (!this.visible) return;
     this.actionButtons.style.display = spectating ? 'none' : '';
     this.shoveBtn.style.display = shoveEnabled ? '' : 'none';
@@ -144,6 +155,11 @@ export class TouchControls {
     this.harpoonBtn.classList.toggle('cooling', hcd > 0.001);
     this.harpoonBtn.classList.toggle('ready', hcd <= 0.001);
     this.spectateBtn.style.display = spectating ? '' : 'none';
+    if (weaponName) {
+      const label = this.harpoonBtn.querySelector('span');
+      const text = weaponName.split(' ')[0].toUpperCase();
+      if (label && label.textContent !== text) label.textContent = text;
+    }
   }
 
   private bindZones(): void {
@@ -217,11 +233,26 @@ export class TouchControls {
             vibrate(12);
           }
           break;
+        case 'swap':
+          if (down) {
+            touchState.weaponStep += 1;
+            vibrate(8);
+          }
+          break;
+        case 'aim':
+          if (down) {
+            touchState.aiming = !touchState.aiming;
+            this.root.querySelector('[data-btn="aim"]')?.classList.toggle('on', touchState.aiming);
+            vibrate(8);
+          }
+          break;
         case 'harpoon':
           if (down) {
             touchState.harpoonQueued = true;
             vibrate(14);
           }
+          // held: keeps firing until the magazine runs dry
+          touchState.fireHeld = down;
           break;
         case 'sprint':
           if (down) {

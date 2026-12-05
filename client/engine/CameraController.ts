@@ -75,6 +75,12 @@ export class CameraController {
     this.spectatorIndex = Math.max(0, this.spectatorIndex + dir);
   }
 
+  /** Aim mode (hold right mouse / AIM button): over-the-shoulder, zoomed, crosshair shown */
+  public aiming = false;
+  /** 0 = normal view, 1 = fully in aim mode (eased) */
+  private aimK = 0;
+  private baseFov = 68;
+
   public toggleViewMode(): CameraViewMode {
     this.viewMode = this.viewMode === 'third' ? 'first' : 'third';
     return this.viewMode;
@@ -89,6 +95,14 @@ export class CameraController {
     allPlayers: PlayerState[],
     dt: number
   ): void {
+    // ease in and out of aim mode, zooming a little
+    const wantAim = this.aiming && localPlayer?.status === 'alive' ? 1 : 0;
+    this.aimK += (wantAim - this.aimK) * Math.min(1, dt * 12);
+    const fov = this.baseFov * (1 - this.aimK * 0.22);
+    if (Math.abs(this.camera.fov - fov) > 0.05) {
+      this.camera.fov = fov;
+      this.camera.updateProjectionMatrix();
+    }
     let target = localPlayer;
     // out of the race (caught for good, or crossed and waiting): watch whoever is still going
     if (!target || target.status === 'eliminated' || target.status === 'finished') {
@@ -119,12 +133,39 @@ export class CameraController {
     } else {
       const dist = target.status === 'catching' ? 5.8 : 4.7;
       const cosP = Math.cos(this.pitch * 0.7);
-      const desiredX = target.x - fwdX * dist * cosP;
-      const desiredZ = target.z - fwdZ * dist * cosP;
-      const desiredY = Math.max(0.55, target.y + 1.85 - Math.sin(this.pitch) * 2.6);
+      let desiredX = target.x - fwdX * dist * cosP;
+      let desiredZ = target.z - fwdZ * dist * cosP;
+      let desiredY = Math.max(0.55, target.y + 1.85 - Math.sin(this.pitch) * 2.6);
+      let lookX = target.x;
+      let lookY = target.y + 1.15;
+      let lookZ = target.z;
 
-      this.currentPos.lerp(new THREE.Vector3(desiredX, desiredY, desiredZ), Math.min(1, dt * 15));
-      this.targetLook.lerp(new THREE.Vector3(target.x, target.y + 1.15, target.z), Math.min(1, dt * 18));
+      // Aim mode: pivot over the right shoulder, pull in close and look straight ahead past the
+      // player, so the crosshair (screen centre) sits beside them instead of on their back
+      const k = this.aimK;
+      if (k > 0.001) {
+        // the player's right is (-cos yaw, sin yaw): facing +Z, that's -X
+        const px = target.x - Math.cos(this.yaw) * 0.75;
+        const pz = target.z + Math.sin(this.yaw) * 0.75;
+        const py = target.y + 1.6;
+        const cosA = Math.cos(this.pitch);
+        const aimDist = 2.2;
+        const ax = px - fwdX * aimDist * cosA;
+        const az = pz - fwdZ * aimDist * cosA;
+        const ay = Math.max(0.55, py - Math.sin(this.pitch) * aimDist);
+        const lx = px + fwdX * cosA * 14;
+        const ly = py + Math.sin(this.pitch) * 14;
+        const lz = pz + fwdZ * cosA * 14;
+        desiredX += (ax - desiredX) * k;
+        desiredY += (ay - desiredY) * k;
+        desiredZ += (az - desiredZ) * k;
+        lookX += (lx - lookX) * k;
+        lookY += (ly - lookY) * k;
+        lookZ += (lz - lookZ) * k;
+      }
+
+      this.currentPos.lerp(new THREE.Vector3(desiredX, desiredY, desiredZ), Math.min(1, dt * (15 + k * 15)));
+      this.targetLook.lerp(new THREE.Vector3(lookX, lookY, lookZ), Math.min(1, dt * (18 + k * 30)));
     }
 
     this.camera.position.copy(this.currentPos);
@@ -142,7 +183,8 @@ export class CameraController {
   public resize(aspect: number): void {
     this.camera.aspect = aspect;
     // Widen vertical FOV on portrait screens so the next slab stays in view
-    this.camera.fov = aspect < 1 ? 82 : 68;
+    this.baseFov = aspect < 1 ? 82 : 68;
+    this.camera.fov = this.baseFov * (1 - this.aimK * 0.22);
     this.camera.updateProjectionMatrix();
   }
 }

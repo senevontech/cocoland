@@ -655,7 +655,10 @@ describe('Relics, gate, leviathan, tide', () => {
     stepSimulation(sim, new Map(), FIXED_DT);
     expect(low.tideHit).toBe(s.index);
     expect(Math.abs(low.vx)).toBeGreaterThan(5);
-    expect(high.tideHit).toBe(-1);
+    // jumping it is a clean escape: a close call, no knock
+    expect(sim.events.some((e) => e.type === 'tide_hit' && e.playerId === 'high')).toBe(false);
+    expect(sim.events.some((e) => e.type === 'close_call' && e.playerId === 'high')).toBe(true);
+    expect(Math.abs(high.vx)).toBeLessThan(1);
   });
 });
 

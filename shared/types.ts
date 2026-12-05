@@ -59,6 +59,13 @@ export interface PlayerInput {
   shove: boolean;
   /** Throw a harpoon at the nearest lake monster (optional: bots / old clients omit it) */
   harpoon?: boolean;
+  /**
+   * Where the crosshair points when firing (world x, y, z): the creature under it, or the spot
+   * on the water / in the sky. Shots fly from the weapon toward this point.
+   */
+  aim?: [number, number, number];
+  /** Weapon the player wants in hand (sent until the switch happens) */
+  weapon?: string;
 }
 
 export interface SlabDefinition {
@@ -291,10 +298,26 @@ export interface PlayerState {
   huntBuff: number;
   /** Index of the last tidal wave that hit this player (each wave hits once) */
   tideHit: number;
-  /** Hunting weapon brought into the match (see shared/weapons.ts) */
+  /** Weapon in hand (see shared/weapons.ts); switchable in the match */
   weapon?: string;
+  /** Weapons this player carries (their unlocked ones), in WEAPON_ORDER */
+  arsenal?: string[];
+  /** Rounds left in each weapon's magazine, indexed like WEAPON_ORDER (the one in hand is `ammo`) */
+  mags: number[];
+  /** Seconds left of putting one weapon away and drawing another */
+  switchTimer: number;
   /** Damage this player has dealt the leviathan */
   bossDamage: number;
+  /** Shots left in the magazine (MAG_SIZE when full) */
+  ammo: number;
+  /** Seconds until the reload finishes (0 = not reloading) */
+  reloadTimer: number;
+  /** Clean landings in a row (a fall, catch or wave hit resets it) */
+  combo: number;
+  /** Best combo this match */
+  bestCombo: number;
+  /** Last slab landed on (a combo counts new footing only) */
+  comboSlab: string | null;
   lastProcessedInputSeq: number;
 }
 
@@ -369,7 +392,15 @@ export type SimEventType =
   /** playerId threw bait to (x, z) */
   | 'bait'
   /** playerId caught a lake creature */
-  | 'creature';
+  | 'creature'
+  /** playerId got away by a hair (dir: 1 jumped a wave, 2 escaped a giant, 3 dodged a slam) */
+  | 'close_call'
+  /** playerId's combo hit a milestone (dir = combo) */
+  | 'combo'
+  /** playerId emptied the magazine and started reloading */
+  | 'reload'
+  /** playerId switched weapon */
+  | 'weapon_switch';
 
 export interface SimEvent {
   type: SimEventType;

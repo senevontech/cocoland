@@ -11,7 +11,7 @@ export interface WeaponSpec {
   /** Short line for the loadout picker */
   blurb: string;
   unlockLevel: number;
-  /** Seconds between shots */
+  /** Seconds between shots (hold the trigger to keep firing until the magazine is empty) */
   cooldown: number;
   range: number;
   /**
@@ -31,13 +31,19 @@ export interface WeaponSpec {
 }
 
 export const WEAPONS: Record<WeaponId, WeaponSpec> = {
-  harpoon: { id: 'harpoon', name: 'Harpoon', blurb: 'One target, long stun', unlockLevel: 1, cooldown: 5, range: 16, pattern: 'single', cone: 0.5, stun: 4.5, damage: 2, tracers: 1, color: '#e7c27a' },
-  spear: { id: 'spear', name: 'Spear gun', blurb: 'Precise and long range', unlockLevel: 2, cooldown: 2.6, range: 24, pattern: 'single', cone: 0.75, stun: 5.5, damage: 3, tracers: 1, color: '#cfe8ff' },
-  bait: { id: 'bait', name: 'Bait', blurb: 'Lure tall men away for 6 s', unlockLevel: 3, cooldown: 9, range: 14, pattern: 'throw', cone: 0, stun: 0, damage: 0, tracers: 1, color: '#ff9a3c' },
-  shotgun: { id: 'shotgun', name: 'Shotgun', blurb: 'Hits everything in a short cone', unlockLevel: 4, cooldown: 3, range: 10, pattern: 'cone', cone: 0.3, stun: 3, damage: 4, tracers: 6, color: '#ffe08a' },
-  flare: { id: 'flare', name: 'Flare gun', blurb: 'Blinds all nearby, stalls the leviathan', unlockLevel: 6, cooldown: 12, range: 22, pattern: 'area', cone: 0, stun: 5, damage: 1, tracers: 1, color: '#ff4d57' },
-  assault: { id: 'assault', name: 'Assault gun', blurb: '4-round burst, best damage', unlockLevel: 8, cooldown: 1.4, range: 18, pattern: 'single', cone: 0.6, stun: 2.2, damage: 4, tracers: 4, color: '#9dff6a' },
+  harpoon: { id: 'harpoon', name: 'Harpoon', blurb: 'One target, long stun', unlockLevel: 1, cooldown: 0.8, range: 16, pattern: 'single', cone: 0.5, stun: 4.5, damage: 2, tracers: 1, color: '#e7c27a' },
+  spear: { id: 'spear', name: 'Spear gun', blurb: 'Precise and long range', unlockLevel: 2, cooldown: 0.55, range: 24, pattern: 'single', cone: 0.75, stun: 5.5, damage: 3, tracers: 1, color: '#cfe8ff' },
+  bait: { id: 'bait', name: 'Bait', blurb: 'Lure tall men away for 6 s', unlockLevel: 3, cooldown: 1.5, range: 14, pattern: 'throw', cone: 0, stun: 0, damage: 0, tracers: 1, color: '#ff9a3c' },
+  shotgun: { id: 'shotgun', name: 'Shotgun', blurb: 'Hits everything in a short cone', unlockLevel: 4, cooldown: 0.9, range: 10, pattern: 'cone', cone: 0.3, stun: 3, damage: 4, tracers: 6, color: '#ffe08a' },
+  flare: { id: 'flare', name: 'Flare gun', blurb: 'Blinds all nearby, stalls the leviathan', unlockLevel: 6, cooldown: 3.5, range: 22, pattern: 'area', cone: 0, stun: 5, damage: 1, tracers: 1, color: '#ff4d57' },
+  assault: { id: 'assault', name: 'Assault gun', blurb: 'Fully automatic, best damage', unlockLevel: 8, cooldown: 0.14, range: 18, pattern: 'single', cone: 0.6, stun: 1.2, damage: 1, tracers: 1, color: '#9dff6a' },
 };
+
+/** Every weapon holds this many shots, then reloads */
+export const MAG_SIZE = 10;
+export const RELOAD_TIME = 2;
+/** Seconds to put one weapon away and draw another (no firing meanwhile) */
+export const SWITCH_TIME = 0.35;
 
 export const WEAPON_ORDER: WeaponId[] = ['harpoon', 'spear', 'bait', 'shotgun', 'flare', 'assault'];
 
@@ -52,13 +58,15 @@ export function unlockedWeapons(level: number): WeaponId[] {
 
 // --- Hunting -----------------------------------------------------------------
 /** Damage within TAKEDOWN_WINDOW seconds that floors a tall man (or grinner) for good */
-export const TALLMAN_TAKEDOWN_HP = 7;
+export const TALLMAN_TAKEDOWN_HP = 12;
 export const TAKEDOWN_WINDOW = 8;
 export const TAKEDOWN_DOWN_TIME = 18;
-export const BEAST_HP = 30;
-export const LEVIATHAN_HP = 60;
+export const BEAST_HP = 45;
+export const LEVIATHAN_HP = 90;
 /** Seconds the leviathan stalls per hit (a flare stalls it for FLARE_STALL) */
-export const LEVIATHAN_HIT_STALL = 0.4;
+export const LEVIATHAN_HIT_STALL = 0.15;
+/** A flare can't stall the leviathan again until this long after its last flare stall ended */
+export const FLARE_STALL_RECOVERY = 5;
 export const FLARE_STALL = 3;
 export const BAIT_TIME = 6;
 export const BAIT_RADIUS = 45;
@@ -71,3 +79,14 @@ export const BOUNTY = {
   leviathanFinal: 150,
   leviathanShare: 40,
 } as const;
+
+/** A bot's weapon: tougher bots carry better guns, with a little variety between them */
+export function botWeapon(difficulty: 'easy' | 'normal' | 'hard' | undefined, index: number): WeaponId {
+  const pool: Record<string, WeaponId[]> = {
+    easy: ['harpoon', 'harpoon', 'bait'],
+    normal: ['spear', 'harpoon', 'shotgun', 'bait'],
+    hard: ['spear', 'shotgun', 'assault', 'flare'],
+  };
+  const list = pool[difficulty ?? 'normal'];
+  return list[index % list.length];
+}

@@ -284,12 +284,18 @@ export class MonsterSystem {
   private serpent: SerpentRenderer | null = null;
   private readonly tallMen = new Map<string, TallManRenderer>();
   private readonly grinners = new Map<string, GrinnerRenderer>();
+  /** Lake creatures: small glowing fish, cheap meshes (shared geometry + material) */
+  private readonly fish = new Map<string, THREE.Group>();
+  private fishGeo: THREE.BufferGeometry | null = null;
+  private fishTailGeo: THREE.BufferGeometry | null = null;
+  private fishMat: THREE.MeshBasicMaterial | null = null;
 
   constructor(initialMonsters: MonsterState[]) {
     for (const m of initialMonsters) {
       if (m.kind === 'serpent') this.ensureSerpent();
       else if (m.kind === 'tallman') this.ensureTallMan(m.id);
       else if (m.kind === 'grinner') this.ensureGrinner(m.id);
+      else if (m.kind === 'fish') this.ensureFish(m.id);
       else this.addRig(m);
     }
     // Swap procedural stand-ins for the real model as soon as it has loaded
@@ -504,7 +510,23 @@ export class MonsterSystem {
         this.ensureGrinner(m.id).sync(m, dt, camera);
         continue;
       }
+      if (m.kind === 'fish') {
+        const f = this.ensureFish(m.id);
+        const near = !camera || (m.x - camera.x) ** 2 + (m.z - camera.z) ** 2 < MONSTER_DRAW_RANGE * MONSTER_DRAW_RANGE;
+        f.visible = near && m.y > -1.6;
+        if (f.visible) {
+          f.position.lerp(this.tmp.set(m.x, m.y, m.z), Math.min(1, dt * 12));
+          f.rotation.y = m.yaw;
+          f.children[1].rotation.y = Math.sin(this.swimTime * 14 + m.patrolPhase) * 0.5;
+        }
+        continue;
+      }
       const rig = this.rigs.get(m.id) ?? this.addRig(m);
+      // the legendary beast: the anglerfish, grown enormous, lure burning red
+      if (m.kind === 'beast') {
+        rig.root.scale.setScalar(4.2);
+        rig.glowMat?.color.set('#ff2a3d');
+      }
 
       const visible = !camera || (m.x - camera.x) ** 2 + (m.z - camera.z) ** 2 < MONSTER_DRAW_RANGE * MONSTER_DRAW_RANGE;
       rig.root.visible = visible;
@@ -574,8 +596,39 @@ export class MonsterSystem {
     }
   }
 
+  private ensureFish(id: string): THREE.Group {
+    let f = this.fish.get(id);
+    if (!f) {
+      if (!this.fishGeo) {
+        this.fishGeo = new THREE.SphereGeometry(0.22, 8, 6).scale(0.8, 0.7, 1.6);
+        this.fishTailGeo = new THREE.ConeGeometry(0.18, 0.32, 4).rotateX(-Math.PI / 2).translate(0, 0, -0.42);
+        this.fishMat = new THREE.MeshBasicMaterial({ color: '#7ff7ff', toneMapped: false });
+      }
+      f = new THREE.Group();
+      // a little shoal of three
+      const body = new THREE.Mesh(this.fishGeo, this.fishMat!);
+      const tail = new THREE.Mesh(this.fishTailGeo!, this.fishMat!);
+      const mates = new THREE.Group();
+      for (const [dx, dz] of [[0.5, -0.4], [-0.45, -0.55]]) {
+        const b = new THREE.Mesh(this.fishGeo, this.fishMat!);
+        b.position.set(dx, -0.05, dz);
+        b.scale.setScalar(0.8);
+        mates.add(b);
+      }
+      f.add(body, tail, mates);
+      this.fish.set(id, f);
+      this.root.add(f);
+    }
+    return f;
+  }
+
   public dispose(): void {
     this.unsubscribe();
+    for (const f of this.fish.values()) this.root.remove(f);
+    this.fish.clear();
+    this.fishGeo?.dispose();
+    this.fishTailGeo?.dispose();
+    this.fishMat?.dispose();
     for (const id of [...this.rigs.keys()]) this.removeRig(id);
     this.serpent?.dispose();
     for (const t of this.tallMen.values()) t.dispose();

@@ -1,4 +1,9 @@
 import { MAP_SUMMARIES } from '@shared/maps';
+import { MAG_SIZE, RELOAD_TIME, WEAPON_ORDER, WEAPONS, weaponOf, type WeaponId } from '@shared/weapons';
+import { levelOf, progress, xpForLevel } from '../progress/profile';
+import { matchTracker, type MatchSummary } from '../progress/match';
+import { CODEX_TOTAL, codexCount, today, weekId, weeklyChallenges } from '../progress/content';
+import { dailySeed } from '../progress/cloud';
 import {
   bossZAt,
   gateOpen,
@@ -8,7 +13,6 @@ import {
   relicsNeeded,
   relicsRequired,
   tideAt,
-  HARPOON_COOLDOWN,
   PLAYER_MAX_HEALTH,
   SERPENT_PROVOKE_RANGE,
   SERPENT_PROVOKE_RANGE_UP,
@@ -75,6 +79,10 @@ export interface UIHandlers {
     mapId: MapId;
     botCount: number;
     botDifficulty: BotDifficulty;
+    weapon: WeaponId;
+    /** Daily Lake run: the day, and the seed everyone shares that day */
+    daily?: string;
+    seed?: number;
   }) => void;
   onQuickPlay: (name: string, color: string) => void;
   onCancelQueue: () => void;
@@ -153,6 +161,7 @@ export class UIManager {
     harpoonStatus?: HTMLElement;
     harpoonMeter?: HTMLElement;
     relics?: HTMLElement;
+    combo?: HTMLElement;
     relicsValue?: HTMLElement;
     relicGems?: HTMLElement;
     relicGate?: HTMLElement;
@@ -174,12 +183,16 @@ export class UIManager {
       if (s.name && !this.nameEdited) this.playerName = s.name;
       if (this.screen === 'menu') this.renderMenu();
     });
+    // level ups (and progress synced from the account) unlock weapons
+    progress.onChange(() => {
+      if (this.screen === 'menu') this.renderMenu();
+    });
     this.renderMenu();
     // UI feedback: confirm chime on match-starting buttons, soft click on everything else
     this.root.addEventListener('click', (e) => {
       const btn = (e.target as Element | null)?.closest?.('button');
       if (!btn) return;
-      const starts = ['btn-play-offline', 'btn-start-online', 'btn-play-again', 'btn-quick-play', 'btn-create-private', 'btn-join-room'];
+      const starts = ['btn-play-offline', 'btn-start-online', 'btn-play-again', 'btn-quick-play', 'btn-create-private', 'btn-join-room', 'btn-daily'];
       if (starts.includes(btn.id)) SoundEngine.playUiSelect();
       else SoundEngine.playUiClick();
     });
@@ -289,7 +302,8 @@ export class UIManager {
     coopSuccess: boolean | null,
     reason: string,
     rankings: PlayerRanking[],
-    online: 'room' | 'mm' | null
+    online: 'room' | 'mm' | null,
+    summary: MatchSummary | null = null
   ): void {
     this.stopQueueTimer();
     this.screen = 'results';
@@ -316,6 +330,8 @@ export class UIManager {
               <p class="sub">${this.esc(reason)}</p>
             </div>
           </header>
+          ${summary ? this.summaryHtml(summary) : ''}
+          ${summary && matchTracker.lastDaily ? '<div class="daily-board" id="daily-board"><span class="field-label">Today’s Daily Lake</span><p class="msec-note">Loading leaderboard…</p></div>' : ''}
 
           <div class="table-wrap">
             <table class="score-table">
@@ -355,7 +371,7 @@ export class UIManager {
           </div>
 
           <footer class="sheet-foot" style="grid-template-columns: 1fr auto;">
-            <button id="btn-play-again" class="btn btn-primary btn-lg">${online === 'room' ? 'Return to lobby' : online === 'mm' ? 'Find another match' : 'Play again'} <span class="arrow">→</span></button>
+            <button id="btn-play-again" class="btn btn-primary btn-lg">${online === 'room' ? 'Return to lobby' : online === 'mm' ? 'Find another match' : 'Play again <kbd class="key-hint">R</kbd>'} <span class="arrow">→</span></button>
             <button id="btn-back-menu" class="btn btn-lg">Menu</button>
           </footer>
         </div>
@@ -368,6 +384,49 @@ export class UIManager {
     this.root.querySelector('#btn-back-menu')?.addEventListener('click', () => {
       this.handlers.onExitMatch();
     });
+  }
+
+  /** XP, level, personal best, medal, codex and challenges from the match just played */
+  private summaryHtml(s: MatchSummary): string {
+    const from = xpForLevel(s.levelAfter);
+    const to = xpForLevel(s.levelAfter + 1);
+    const xpNow = s.xpBefore + s.xp;
+    const pct = Math.round(((xpNow - from) / Math.max(1, to - from)) * 100);
+    const fmt = (sec: number) => `${Math.floor(sec / 60)}:${(sec % 60).toFixed(2).padStart(5, '0')}`;
+    const lines: string[] = [];
+    if (s.finishTime !== null) {
+      lines.push(
+        s.newBest
+          ? `<b class="pb">New personal best · ${fmt(s.finishTime)}</b>${s.prevBest !== null ? ` <span>(${(s.finishTime - s.prevBest).toFixed(2)} s)</span>` : ''}`
+          : `${fmt(s.finishTime)}${s.prevBest !== null ? ` <span>· best ${fmt(s.prevBest)} (+${(s.finishTime - s.prevBest).toFixed(2)} s)</span>` : ''}`
+      );
+    }
+    if (s.medal) lines.push(`<i class="medal ${s.medal}"></i>${s.medal[0].toUpperCase() + s.medal.slice(1)} medal${s.newMedal ? ' · <b>new!</b>' : ''}`);
+    for (const c of s.challengesDone) lines.push(`<b>Challenge complete</b> · ${this.esc(c)}`);
+    if (s.codexNew.length) lines.push(`<b>Codex</b> · ${s.codexNew.map((n) => this.esc(n)).join(', ')} <span>(${s.codexTotal}/${CODEX_TOTAL})</span>`);
+    if (s.unlocked.length) lines.push(`<b>Unlocked</b> · ${s.unlocked.map((w) => WEAPONS[w].name).join(', ')}`);
+    return `
+      <div class="summary">
+        <div class="summary-xp">
+          <span class="summary-gain">+${s.xp} XP</span>
+          <span class="level-chip"><b>Lv ${s.levelAfter}</b><i style="--p:${pct}%"></i><small>${xpNow - from}/${to - from}</small></span>
+          ${s.levelAfter > s.levelBefore ? '<span class="level-up">Level up!</span>' : ''}
+          <ul class="summary-breakdown">${s.breakdown.map(([k, v]) => `<li><span>${this.esc(k)}</span><b>+${v}</b></li>`).join('')}</ul>
+        </div>
+        <ul class="summary-lines">${lines.map((l) => `<li>${l}</li>`).join('')}</ul>
+      </div>`;
+  }
+
+  /** Fill in the Daily Lake leaderboard on the results screen */
+  public showDailyBoard(rows: Array<{ name: string; timeMs: number; relics: number; me: boolean }>): void {
+    const el = this.root.querySelector('#daily-board');
+    if (!el) return;
+    const fmt = (ms: number) => `${Math.floor(ms / 60000)}:${((ms % 60000) / 1000).toFixed(2).padStart(5, '0')}`;
+    el.innerHTML = `<span class="field-label">Today’s Daily Lake</span>${
+      rows.length
+        ? `<ol>${rows.map((r) => `<li class="${r.me ? 'me' : ''}"><span>${this.esc(r.name)}</span><b>${fmt(r.timeMs)}</b><small>${r.relics} relics</small></li>`).join('')}</ol>`
+        : `<p class="msec-note">${account.state.signedIn ? 'No times yet today. Be the first.' : 'Sign in with Senevon to post your time.'}</p>`
+    }`;
   }
 
   /** Rankings don't carry a "local" flag; the only human in an offline match is the local player. */
@@ -406,6 +465,35 @@ export class UIManager {
     if (s.loading) return `<span class="acct muted">Checking account…</span>`;
     if (!s.signedIn) return `<button id="btn-sign-in" class="acct-btn">Sign in with Senevon</button>`;
     return `<span class="acct"><i class="acct-dot"></i><span class="acct-name">${this.esc(s.name ?? 'Signed in')}</span><button id="btn-sign-out" class="acct-link">Sign out</button></span>`;
+  }
+
+  /** Level + XP bar and the weapon picker (locked weapons show the level that unlocks them) */
+  private loadoutHtml(compact: boolean): string {
+    const xp = progress.profile.xp;
+    const level = levelOf(xp);
+    const from = xpForLevel(level);
+    const to = xpForLevel(level + 1);
+    const pct = Math.round(((xp - from) / Math.max(1, to - from)) * 100);
+    const chosen = progress.weapon;
+    const shortName: Record<WeaponId, string> = { harpoon: 'Harpoon', spear: 'Spear', bait: 'Bait', shotgun: 'Shotgun', flare: 'Flare', assault: 'Assault' };
+    const buttons = WEAPON_ORDER.map((id) => {
+      const w = WEAPONS[id];
+      const locked = w.unlockLevel > level;
+      return compact
+        ? `<button class="seg wpn ${id === chosen ? 'active' : ''}" data-weapon="${id}" ${locked ? 'disabled' : ''} title="${this.esc(w.name)}${locked ? ` · unlocks at level ${w.unlockLevel}` : ''}">${locked ? `Lv${w.unlockLevel}` : shortName[id]}</button>`
+        : `<button class="wpn ${id === chosen ? 'active' : ''} ${locked ? 'locked' : ''}" data-weapon="${id}" ${locked ? 'disabled' : ''}>
+             <b>${w.name}</b><span>${locked ? `Unlocks at level ${w.unlockLevel}` : w.blurb}</span>
+           </button>`;
+    }).join('');
+    if (compact) return `<div class="segmented cseg cweapons">${buttons}</div>`;
+    return `
+      <div class="hero-loadout">
+        <div class="loadout-head">
+          <span class="msec-label" title="You carry every unlocked weapon (switch with 1-6, the wheel or SWAP); this is the one in hand at the start"><b>W</b>Start with</span>
+          <span class="level-chip" title="${xp} XP"><b>Lv ${level}</b><i style="--p:${pct}%"></i><small>${xp - from}/${to - from} XP</small></span>
+        </div>
+        <div class="weapon-grid">${buttons}</div>
+      </div>`;
   }
 
   private nameAndColorHtml(): string {
@@ -449,8 +537,35 @@ export class UIManager {
       </section>`;
   }
 
+  private dailyButtonHtml(): string {
+    const day = today();
+    const best = progress.profile.best[`daily:${day}`];
+    const fmt = (s: number) => `${Math.floor(s / 60)}:${(s % 60).toFixed(1).padStart(4, '0')}`;
+    return `<button id="btn-daily" class="btn btn-daily"><b>Daily Lake</b><span>${best ? `your best ${fmt(best)}` : 'same lake for everyone today'}</span><span class="arrow">→</span></button>`;
+  }
+
+  /** This week's three challenges with progress */
+  private weeklyHtml(): string {
+    const p = progress.profile;
+    const week = weekId();
+    const base = p.weekly.week === week ? p.weekly.base : p.stats;
+    const done = p.weekly.week === week ? p.weekly.done : [];
+    return `
+      <section class="weekly">
+        <span class="field-label">This week · codex ${codexCount(p.codex)}/${CODEX_TOTAL}</span>
+        <ul>${weeklyChallenges(week)
+          .map((c) => {
+            const n = Math.min(c.target, Math.max(0, p.stats[c.stat] - base[c.stat]));
+            const complete = done.includes(c.id);
+            return `<li class="${complete ? 'done' : ''}"><span>${this.esc(c.text)}</span><i style="--p:${Math.round(((complete ? c.target : n) / c.target) * 100)}%"></i><b>${complete ? '✓' : `${n}/${c.target}`}</b></li>`;
+          })
+          .join('')}</ul>
+      </section>`;
+  }
+
   private offlineConfigHtml(): string {
     return `
+      ${this.weeklyHtml()}
       <section class="msec msec-mode">
         <h2 class="msec-label"><b>01</b>Mode</h2>
         <div class="tile-grid">
@@ -470,7 +585,10 @@ export class UIManager {
           ${MAP_SUMMARIES.map(
             (m) => `
             <button class="tile map-tile ${m.id === this.selectedMap ? 'active' : ''}" data-map="${m.id}" title="${this.esc(m.description)}">
-              <span class="tile-title">${m.name}</span>
+              <span class="tile-title">${m.name}${(() => {
+                const medal = progress.profile.medals[`${m.id}:${this.selectedMode}`];
+                return medal ? ` <i class="medal ${medal}" title="${medal} medal"></i>` : '';
+              })()}</span>
               <span class="tile-meta">${this.diffBars(m.difficulty)}</span>
             </button>`
           ).join('')}
@@ -582,9 +700,11 @@ export class UIManager {
               <label class="msec-label" for="inp-name"><b>00</b>Explorer</label>
               <div class="explorer-row">${this.nameAndColorHtml()}</div>
             </div>
+            ${this.loadoutHtml(false)}
 
             <div class="hero-cta">
               ${this.ctaHtml('btn-xl')}
+              ${this.playType === 'offline' ? this.dailyButtonHtml() : ''}
               ${this.errorMessage ? `<div class="error-toast">${this.esc(this.errorMessage)}</div>` : ''}
             </div>
           </aside>
@@ -620,7 +740,7 @@ export class UIManager {
       body = `
           <div class="cbody">
             <div class="ccol">
-              <div class="crow">${this.nameAndColorHtml().replace('class="swatch-row"', 'class="swatch-row cswatches"')}</div>
+              <div class="crow">${this.nameAndColorHtml().replace('class="swatch-row"', 'class="swatch-row cswatches"')}</div>${this.loadoutHtml(true)}
               <div class="segmented cseg">
                 ${MODE_INFO.map((m) => `<button class="seg mode-pill ${m.id === this.selectedMode ? 'active' : ''}" data-mode="${m.id}">${short[m.id]}</button>`).join('')}
               </div>
@@ -653,7 +773,7 @@ export class UIManager {
     } else if (this.playType === 'online') {
       body = `
           <div class="cbody">
-            <div class="ccol"><div class="crow">${this.nameAndColorHtml().replace('class="swatch-row"', 'class="swatch-row cswatches"')}</div></div>
+            <div class="ccol"><div class="crow">${this.nameAndColorHtml().replace('class="swatch-row"', 'class="swatch-row cswatches"')}</div>${this.loadoutHtml(true)}</div>
             <ol class="steps csteps">
               <li><b>Match</b><span>Join players searching now</span></li>
               <li><b>30s</b><span>Waits for more players</span></li>
@@ -664,7 +784,7 @@ export class UIManager {
       body = `
           <div class="cbody">
             <div class="ccol">
-              <div class="crow">${this.nameAndColorHtml().replace('class="swatch-row"', 'class="swatch-row cswatches"')}</div>
+              <div class="crow">${this.nameAndColorHtml().replace('class="swatch-row"', 'class="swatch-row cswatches"')}</div>${this.loadoutHtml(true)}
               <div class="chint">New room: ${this.roomSummary()}</div>
             </div>
             <div class="ccol">
@@ -687,6 +807,7 @@ export class UIManager {
           ${body}
           <footer class="cfoot">
             ${this.ctaHtml('btn-lg', true)}
+            ${this.playType === 'offline' ? '<button id="btn-daily" class="btn">Daily</button>' : ''}
             <div class="cacct">${this.accountHtml()}</div>
           </footer>
           ${this.errorMessage ? `<div class="error-toast cerror">${this.esc(this.errorMessage)}</div>` : ''}
@@ -717,6 +838,7 @@ export class UIManager {
       this.errorMessage = '';
     });
     bindPick('.swatch', (el) => (this.playerColor = el.dataset.color || AVATAR_COLORS[0]));
+    bindPick('[data-weapon]', (el) => progress.setWeapon(el.dataset.weapon as WeaponId));
     bindPick('.mode-pill', (el) => (this.selectedMode = el.dataset.mode as GameMode));
     bindPick('.map-tile', (el) => (this.selectedMap = el.dataset.map as MapId));
     bindPick('[data-bots]', (el) => (this.botCount = Number(el.dataset.bots)));
@@ -757,6 +879,22 @@ export class UIManager {
         mapId: this.selectedMap,
         botCount: this.botCount,
         botDifficulty: this.botDifficulty,
+        weapon: progress.weapon,
+      });
+    });
+
+    this.root.querySelector('#btn-daily')?.addEventListener('click', () => {
+      const day = today();
+      this.handlers.onStartOffline({
+        playerName: name(),
+        playerColor: this.playerColor,
+        mode: 'respawn_rush',
+        mapId: 'procedural',
+        botCount: 4,
+        botDifficulty: 'normal',
+        weapon: progress.weapon,
+        daily: day,
+        seed: dailySeed(day),
       });
     });
 
@@ -1031,8 +1169,10 @@ export class UIManager {
         <div class="hud-center" data-hz="c">
           <div id="hud-banner-area"></div>
           <div class="danger-text" id="hud-danger-text"></div>
+          <div class="combo" id="hud-combo" hidden><b>0</b><span>combo</span></div>
+          <div class="hitmark" id="hud-hit" aria-hidden="true"></div>
           ${this.touchMode ? '' : `<button id="hud-lock" class="lock-prompt">${ICON_MOUSE}Click to lock mouse &amp; play</button>`}
-          ${this.touchMode ? '' : '<div class="crosshair"></div>'}
+          <div class="crosshair"></div>
         </div>
 
         <div class="hud-bottom">
@@ -1046,9 +1186,12 @@ export class UIManager {
               <span><kbd>Space</kbd> Jump</span>
               <span><kbd>Shift</kbd> Sprint</span>
               <span><kbd>E</kbd> Shove</span>
-              <span><kbd>Q</kbd> Harpoon</span>
+              <span><kbd>RMB</kbd> Aim (hold)</span>
+              <span><kbd>LMB</kbd> / <kbd>Q</kbd> Fire</span>
+              <span><kbd>1</kbd>–<kbd>6</kbd> / wheel Switch weapon</span>
               <span><kbd>V</kbd> View</span>
               <span><kbd>Tab</kbd> Scores</span>
+              <span><kbd>R</kbd> Retry (offline)</span>
             </div>
             <div class="keys-tip">
               <span><i class="tip-red"></i>Red ring — monster strike, move or jump</span>
@@ -1067,9 +1210,10 @@ export class UIManager {
               <div class="row"><span>Shove</span><b id="hud-shove">Ready</b></div>
               <div class="meter" id="hud-shove-meter"><div></div></div>
             </div>
-            <div class="hud-panel shove-meter harpoon-meter">
-              <div class="row"><span>Harpoon</span><b id="hud-harpoon">Ready</b></div>
+            <div class="hud-panel shove-meter harpoon-meter" id="hud-weapon-panel">
+              <div class="row"><span id="hud-weapon-name">Harpoon</span><b id="hud-harpoon">Ready</b></div>
               <div class="meter" id="hud-harpoon-meter"><div></div></div>
+              <div class="arsenal" id="hud-arsenal"></div>
             </div>
             <button id="hud-cam" class="icon-btn cam-btn">${ICON_EYE}<span id="hud-cam-label">${this.cameraMode === 'first' ? '1st' : '3rd'}</span><kbd>V</kbd></button>
           </div>`
@@ -1096,6 +1240,7 @@ export class UIManager {
       scoreboard: q('#hud-scoreboard'),
       danger: q('#hud-danger'),
       dangerText: q('#hud-danger-text'),
+      combo: q('#hud-combo'),
       health: q('#hud-health'),
       healthValue: q('#hud-health-v'),
       healthBar: q('#hud-health-bar'),
@@ -1109,6 +1254,9 @@ export class UIManager {
     };
     this.lastHealth = PLAYER_MAX_HEALTH;
     this.lastRelicKey = '';
+    this.lastCombo = 0;
+    this.aimingShown = false;
+    this.lastArsenalKey = '';
     this.markers.clear();
     this.lastBannerHtml = '';
     this.lastAliveHtml = '';
@@ -1128,6 +1276,70 @@ export class UIManager {
     this.hudEls.bannerArea?.addEventListener('click', (e) => {
       if ((e.target as Element | null)?.closest?.('#hud-leave')) this.handlers.onExitMatch();
     });
+  }
+
+  private hitTimer = 0;
+  private aimingShown = false;
+  /** The crosshair only shows in aim mode (right mouse held / AIM button on) */
+  public setAiming(on: boolean): void {
+    if (on === this.aimingShown) return;
+    this.aimingShown = on;
+    this.root.querySelector('.crosshair')?.classList.toggle('show', on);
+  }
+  /** Your shot left the barrel: a lime ✕ when it struck something, a faint pulse when it missed */
+  public flashHit(hit: boolean): void {
+    const el = this.root.querySelector<HTMLElement>('#hud-hit');
+    if (!el) return;
+    el.classList.remove('hit', 'miss');
+    void el.offsetWidth;
+    el.classList.add(hit ? 'hit' : 'miss');
+    if (hit) SoundEngine.playUiClick();
+    window.clearTimeout(this.hitTimer);
+    this.hitTimer = window.setTimeout(() => el.classList.remove('hit', 'miss'), 260);
+  }
+
+  /** Tried to fire while reloading: the weapon meter shakes */
+  public flashReload(): void {
+    const el = this.root.querySelector<HTMLElement>('#hud-weapon-panel');
+    if (!el) return;
+    el.classList.remove('denied');
+    void el.offsetWidth;
+    el.classList.add('denied');
+  }
+
+  private lastArsenalKey = '';
+  /** The weapons you carry, with their number keys; the one in hand lit up */
+  private updateArsenal(local: PlayerState): void {
+    const el = this.root.querySelector('#hud-arsenal');
+    if (!el) return;
+    const arsenal = local.arsenal ?? [];
+    const key = `${arsenal.join()}|${local.weapon}`;
+    if (key === this.lastArsenalKey) return;
+    this.lastArsenalKey = key;
+    const short: Record<string, string> = { harpoon: 'HRP', spear: 'SPR', bait: 'BAIT', shotgun: 'SG', flare: 'FLR', assault: 'AR' };
+    el.innerHTML = arsenal.length > 1
+      ? arsenal.map((w, i) => `<span class="${w === local.weapon ? 'on' : ''}" title="${weaponOf(w).name}"><b>${i + 1}</b>${short[w] ?? w}</span>`).join('')
+      : '';
+  }
+
+  private lastCombo = 0;
+  /** Combo counter: shows from 3 clean landings, pops on each one */
+  private updateCombo(local: PlayerState | undefined): void {
+    const el = this.hudEls.combo;
+    if (!el) return;
+    const n = local?.status === 'alive' ? local.combo : 0;
+    if (n === this.lastCombo) return;
+    const grew = n > this.lastCombo;
+    this.lastCombo = n;
+    el.hidden = n < 3;
+    if (n < 3) return;
+    el.firstElementChild!.textContent = `×${n}`;
+    el.classList.toggle('hot', n >= 10);
+    if (grew) {
+      el.classList.remove('pop');
+      void el.offsetWidth;
+      el.classList.add('pop');
+    }
   }
 
   /** Relic gems + gate state for the local player */
@@ -1194,12 +1406,21 @@ export class UIManager {
     }
 
     if (els.harpoonStatus) {
-      const label = local.harpoonCooldown > 0 ? `${local.harpoonCooldown.toFixed(1)}s` : 'Ready';
-      const frac = 1 - local.harpoonCooldown / HARPOON_COOLDOWN;
+      // magazine: rounds left, or the reload filling back up
+      const w = weaponOf(local.weapon);
+      const nameEl = this.root.querySelector('#hud-weapon-name');
+      if (nameEl && nameEl.textContent !== w.name) nameEl.textContent = w.name;
+      const reloading = local.reloadTimer > 0;
+      const switching = local.switchTimer > 0;
+      const label = switching ? 'Switching' : reloading ? 'Reloading' : `${local.ammo}/${MAG_SIZE}`;
+      this.updateArsenal(local);
+      const frac = reloading ? 1 - local.reloadTimer / RELOAD_TIME : local.ammo / MAG_SIZE;
       if (els.harpoonStatus.textContent !== label) els.harpoonStatus.textContent = label;
-      els.harpoonStatus.classList.toggle('ready', label === 'Ready');
+      els.harpoonStatus.classList.toggle('ready', !reloading && local.ammo > 0);
+      els.harpoonStatus.classList.toggle('low', !reloading && local.ammo <= 3);
       if (els.harpoonMeter) {
-        els.harpoonMeter.classList.toggle('ready', frac >= 1);
+        els.harpoonMeter.classList.toggle('ready', !reloading);
+        els.harpoonMeter.classList.toggle('reloading', reloading);
         (els.harpoonMeter.firstElementChild as HTMLElement).style.transform = `scaleX(${Math.max(0, Math.min(1, frac)).toFixed(3)})`;
       }
     }
@@ -1301,6 +1522,7 @@ export class UIManager {
 
     this.updateHealthHud(state, local);
     this.updateRelicHud(state, local);
+    this.updateCombo(local);
 
     if (els.lockPrompt) {
       els.lockPrompt.style.display = pointerLocked ? 'none' : 'inline-flex';

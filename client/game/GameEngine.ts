@@ -13,6 +13,9 @@ import { CameraController, type CameraViewMode } from '../engine/CameraControlle
 import { MonsterSystem } from '../engine/MonsterSystem';
 import { ParticleSystem } from '../engine/ParticleSystem';
 import { TextureFactory } from '../engine/TextureFactory';
+import { makeWeaponModel } from '../engine/WeaponModels';
+import { ProjectileFx } from '../engine/ProjectileFx';
+import { creatureHitShape, isHuntable, rayToShape } from '@shared/simulation';
 import { weaponOf } from '@shared/weapons';
 import { ObjectiveRenderer } from '../engine/ObjectiveRenderer';
 import { WorldRenderer } from '../engine/WorldRenderer';
@@ -29,18 +32,8 @@ interface StrikeMarker {
 const STRIKE_MARKER_RADIUS = 1.45;
 
 /** A thrown harpoon in flight (purely visual; the hit is resolved in the simulation). */
-interface HarpoonFx {
-  mesh: THREE.Mesh;
-  from: THREE.Vector3;
-  to: THREE.Vector3;
-  /** Negative: a short delay before it fires (assault bursts) */
-  t: number;
-  dur: number;
-  hit: boolean;
-  /** Arc height (harpoons, flares and bait are lobbed; bullets fly straight) */
-  arc: number;
-  weapon: string;
-}
+/** Ghost recording rate (frames per second of match time) */
+export const GHOST_HZ = 10;
 
 /** A glow that lingers where a flare burst or bait landed */
 interface GlowFx {
@@ -57,6 +50,19 @@ export class GameEngine {
 
   private world: WorldRenderer | null = null;
   private objectives: ObjectiveRenderer | null = null;
+  /** First person: your weapon at the bottom right of the view */
+  private readonly viewModel = new THREE.Group();
+  private viewWeaponId = '';
+  private viewKick = 0;
+  private readonly tmpMuzzle = new THREE.Vector3();
+  /** Your own shot left the barrel (hit: it struck a creature) — for the HUD hit marker */
+  public onLocalShot: ((hit: boolean) => void) | null = null;
+  /** Creatures as last drawn: what the crosshair ray is tested against */
+  private lastMonsters: MonsterState[] = [];
+  private readonly aimO = new THREE.Vector3();
+  private readonly aimD = new THREE.Vector3();
+  /** Personal-best ghost: a see-through runner replaying your best time on this course */
+  private ghost: { avatar: AvatarMesh; frames: number[]; state: PlayerState } | null = null;
   private monsters: MonsterSystem | null = null;
   private readonly wadeTimers = new Map<string, number>();
   /** Players currently drawn in a tall man's hands (their avatar is posed by him) */
@@ -74,12 +80,8 @@ export class GameEngine {
   private landingRing!: THREE.Mesh;
   private landingMat!: THREE.MeshBasicMaterial;
   private readonly tmpDir = new THREE.Vector3();
-  private readonly harpoons: HarpoonFx[] = [];
-  private readonly harpoonGeo = new THREE.CylinderGeometry(0.035, 0.035, 1.6, 5).rotateX(Math.PI / 2);
-  private readonly harpoonMat = new THREE.MeshStandardMaterial({ color: '#3b3530', metalness: 0.6, roughness: 0.4 });
-  private readonly tracerGeo = new THREE.CylinderGeometry(0.03, 0.03, 0.9, 4).rotateX(Math.PI / 2);
-  private readonly ballGeo = new THREE.SphereGeometry(0.16, 8, 6);
-  private readonly weaponMats = new Map<string, THREE.Material>();
+  /** Shots in flight, muzzle flashes, casings, sparks (pooled) */
+  private fx!: ProjectileFx;
   private readonly glows: GlowFx[] = [];
   private glowTex: THREE.CanvasTexture | null = null;
   private serpentRippleTimer = 0;
@@ -106,8 +108,12 @@ export class GameEngine {
     this.cameraController = new CameraController(
       container.clientWidth / Math.max(1, container.clientHeight)
     );
+    this.scene.add(this.cameraController.camera);
+    this.viewModel.position.set(0.26, -0.27, -0.52);
+    this.cameraController.camera.add(this.viewModel);
 
     this.particles = new ParticleSystem();
+    this.fx = new ProjectileFx(this.scene, this.particles, (x, z, s) => this.world?.water.addSplashRipple(x, z, s));
     this.scene.add(this.particles.mesh);
 
     this.scene.add(this.markerRoot);
@@ -232,6 +238,7 @@ export class GameEngine {
       this.objectives.dispose();
       this.objectives = null;
     }
+    this.setGhost(null);
     this.wadeTimers.clear();
     this.heldPrey.clear();
     for (const avatar of this.avatars.values()) {
@@ -247,8 +254,7 @@ export class GameEngine {
       mk.fillMat.dispose();
     }
     this.strikeMarkers.clear();
-    for (const h of this.harpoons) this.scene.remove(h.mesh);
-    this.harpoons.length = 0;
+    this.fx.clear();
     for (const g of this.glows) {
       this.scene.remove(g.sprite);
       (g.sprite.material as THREE.SpriteMaterial).dispose();
@@ -283,6 +289,7 @@ export class GameEngine {
       if (p.id === this.localPlayerId) {
         avatar.setFirstPersonLocal(this.cameraController.viewMode === 'first');
       }
+      avatar.setWeapon(p.weapon);
       avatar.updateFromState(p, dt, p.id === this.localPlayerId);
     }
 
@@ -296,6 +303,7 @@ export class GameEngine {
       this.placeTallManPrey(monsters, players);
     }
 
+    this.lastMonsters = monsters;
     this.objectives?.update(dt, simElapsed, bossSince, localPlayer, players, this.cameraController.camera.position);
     this.updateTallManWake(monsters, dt);
     this.syncStrikeMarkers(monsters);
@@ -308,6 +316,7 @@ export class GameEngine {
 
     if (players.length > 0) {
       this.cameraController.update(localPlayer, players, dt);
+      this.updateViewModel(localPlayer, dt);
     }
 
     if (this.world) {
@@ -318,6 +327,110 @@ export class GameEngine {
     }
 
     this.renderFrame();
+  }
+
+  /**
+   * Where the crosshair (centre of the screen) points: the first creature the camera ray passes
+   * through (same body shapes the simulation hits), else the spot on the water, else the sky.
+   */
+  public aimPoint(): [number, number, number] {
+    const cam = this.cameraController.camera;
+    cam.getWorldPosition(this.aimO);
+    cam.getWorldDirection(this.aimD);
+    const o: [number, number, number] = [this.aimO.x, this.aimO.y, this.aimO.z];
+    const d: [number, number, number] = [this.aimD.x, this.aimD.y, this.aimD.z];
+    let bestT = Infinity;
+    for (const m of this.lastMonsters) {
+      if (!isHuntable(m)) continue;
+      const s = creatureHitShape(m);
+      const hit = rayToShape(o, d, 220, s);
+      if (hit.dist <= s.r && hit.t < bestT) bestT = hit.t;
+    }
+    if (!Number.isFinite(bestT) && d[1] < -0.01) {
+      const tw = -o[1] / d[1];
+      if (tw > 0 && tw < 260) bestT = tw;
+    }
+    if (!Number.isFinite(bestT)) bestT = 120;
+    return [o[0] + d[0] * bestT, o[1] + d[1] * bestT, o[2] + d[2] * bestT];
+  }
+
+  private updateViewModel(local: PlayerState | undefined, dt: number): void {
+    const show = !!local && local.status === 'alive' && this.cameraController.viewMode === 'first';
+    this.viewModel.visible = show;
+    if (!local) return;
+    const id = weaponOf(local.weapon).id;
+    if (id !== this.viewWeaponId) {
+      this.viewModel.clear();
+      const model = makeWeaponModel(id);
+      model.scale.setScalar(0.75);
+      model.traverse((o) => {
+        // drawn after the world, no shadow of its own
+        const mesh = o as THREE.Mesh;
+        if (mesh.isMesh) {
+          mesh.castShadow = false;
+          mesh.renderOrder = 10;
+        }
+      });
+      this.viewModel.add(model);
+      this.viewWeaponId = id;
+    }
+    this.viewKick = Math.max(0, this.viewKick - dt * 7);
+    const sway = Math.sin(performance.now() * 0.004) * 0.006;
+    this.viewModel.position.set(0.26, -0.27 + sway, -0.52 + this.viewKick * 0.12);
+    this.viewModel.rotation.set(this.viewKick * 0.35, 0, 0);
+  }
+
+  /** Show a ghost replaying `frames` ([x, y, z, yaw] at GHOST_HZ), or remove it with null */
+  public setGhost(frames: number[] | null, template?: PlayerState): void {
+    if (this.ghost) {
+      this.scene.remove(this.ghost.avatar.group);
+      this.ghost.avatar.dispose();
+      this.ghost = null;
+    }
+    if (!frames || frames.length < 8 || !template) return;
+    const avatar = new AvatarMesh('Your best', '#ffffff', false, 'ghost');
+    avatar.group.traverse((o) => {
+      const mesh = o as THREE.Mesh;
+      if (!mesh.isMesh) return;
+      const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+      const ghosted = mats.map((m) => {
+        const c = m.clone();
+        c.transparent = true;
+        c.opacity = 0.32;
+        c.depthWrite = false;
+        return c;
+      });
+      mesh.material = Array.isArray(mesh.material) ? ghosted : ghosted[0];
+    });
+    this.scene.add(avatar.group);
+    this.ghost = { avatar, frames, state: { ...template, id: 'ghost', name: 'Your best', isBot: true } };
+  }
+
+  /** Move the ghost to where your best run was at this point in the match */
+  public updateGhost(elapsed: number, dt: number): void {
+    const g = this.ghost;
+    if (!g) return;
+    const n = g.frames.length / 4;
+    const f = Math.min(n - 1, Math.max(0, elapsed * GHOST_HZ));
+    const i = Math.floor(f);
+    const j = Math.min(n - 1, i + 1);
+    const k = f - i;
+    const at = (o: number) => g.frames[i * 4 + o] + (g.frames[j * 4 + o] - g.frames[i * 4 + o]) * k;
+    const s = g.state;
+    const px = s.x;
+    const pz = s.z;
+    const py = s.y;
+    s.x = at(0);
+    s.y = at(1);
+    s.z = at(2);
+    s.yaw = g.frames[i * 4 + 3];
+    s.vx = dt > 0 ? (s.x - px) / dt : 0;
+    s.vz = dt > 0 ? (s.z - pz) / dt : 0;
+    s.vy = dt > 0 ? (s.y - py) / dt : 0;
+    s.grounded = Math.abs(s.vy) < 0.5;
+    s.status = 'alive';
+    g.avatar.group.visible = i < n - 1;
+    g.avatar.updateFromState(s, dt, false);
   }
 
   public renderIdleBackdrop(dt: number): void {
@@ -434,29 +547,7 @@ export class GameEngine {
   }
 
   private updateHarpoons(dt: number): void {
-    for (let i = this.harpoons.length - 1; i >= 0; i--) {
-      const h = this.harpoons[i];
-      h.t += dt;
-      if (h.t < 0) continue;
-      h.mesh.visible = true;
-      const k = Math.min(1, h.t / h.dur);
-      h.mesh.position.lerpVectors(h.from, h.to, k);
-      h.mesh.position.y += Math.sin(k * Math.PI) * h.arc;
-      if (k >= 1) {
-        if (h.weapon === 'flare') {
-          this.addGlow(h.to.x, Math.max(2, h.to.y), h.to.z, '#ff4d57', 9, 2.2, false);
-          this.particles.emitDust(h.to.x, Math.max(2, h.to.y), h.to.z, 22);
-        } else if (h.weapon === 'bait') {
-          this.particles.emitSplash(h.to.x, 0, h.to.z, 10, 0.5);
-        } else {
-          const bullet = h.weapon === 'shotgun' || h.weapon === 'assault';
-          this.particles.emitSplash(h.to.x, Math.max(0, h.to.y), h.to.z, h.hit ? (bullet ? 10 : 26) : bullet ? 4 : 12, h.hit ? 1.1 : 0.7);
-          if (!bullet || h.hit) this.world?.water.addSplashRipple(h.to.x, h.to.z, h.hit ? 1.0 : 0.6);
-        }
-        this.scene.remove(h.mesh);
-        this.harpoons.splice(i, 1);
-      }
-    }
+    this.fx.update(dt);
     for (let i = this.glows.length - 1; i >= 0; i--) {
       const g = this.glows[i];
       g.t += dt;
@@ -470,18 +561,6 @@ export class GameEngine {
         this.glows.splice(i, 1);
       }
     }
-  }
-
-  private weaponMaterial(weapon: string): THREE.Material {
-    let mat = this.weaponMats.get(weapon);
-    if (!mat) {
-      const spec = weaponOf(weapon);
-      mat = weapon === 'harpoon'
-        ? this.harpoonMat
-        : new THREE.MeshBasicMaterial({ color: spec.color, toneMapped: false, fog: false });
-      this.weaponMats.set(weapon, mat);
-    }
-    return mat;
   }
 
   private addGlow(x: number, y: number, z: number, color: string, size: number, life: number, bob: boolean): void {
@@ -503,32 +582,6 @@ export class GameEngine {
     sprite.scale.setScalar(size);
     this.scene.add(sprite);
     this.glows.push({ sprite, t: 0, life, bob });
-  }
-
-  private launchHarpoon(ev: SimEvent): void {
-    const weapon = ev.weapon ?? 'harpoon';
-    const from = new THREE.Vector3(ev.x, ev.y, ev.z);
-    const to = new THREE.Vector3(ev.tx ?? ev.x, ev.ty ?? 0, ev.tz ?? ev.z);
-    const bullet = weapon === 'shotgun' || weapon === 'assault';
-    // pellets spread; an assault burst comes out as a quick rattle
-    const pellets = weapon === 'shotgun' ? 6 : 1;
-    const rounds = weapon === 'assault' ? 4 : 1;
-    for (let r = 0; r < rounds; r++) {
-      for (let k = 0; k < pellets; k++) {
-        const dest = to.clone();
-        if (weapon === 'shotgun') dest.add(new THREE.Vector3((Math.random() - 0.5) * 1.4, (Math.random() - 0.5) * 0.8, (Math.random() - 0.5) * 1.4));
-        if (weapon === 'assault') dest.add(new THREE.Vector3((Math.random() - 0.5) * 0.5, (Math.random() - 0.5) * 0.5, (Math.random() - 0.5) * 0.5));
-        const geo = bullet ? this.tracerGeo : weapon === 'flare' || weapon === 'bait' ? this.ballGeo : this.harpoonGeo;
-        const mesh = new THREE.Mesh(geo, this.weaponMaterial(weapon));
-        mesh.position.copy(from);
-        mesh.lookAt(dest);
-        mesh.visible = r === 0;
-        this.scene.add(mesh);
-        const speed = bullet ? 120 : weapon === 'spear' ? 70 : weapon === 'flare' ? 30 : weapon === 'bait' ? 22 : 45;
-        const arc = bullet ? 0 : weapon === 'flare' ? 4 : weapon === 'bait' ? 3 : weapon === 'spear' ? 0.25 : 0.6;
-        this.harpoons.push({ mesh, from, to: dest, t: -r * 0.09, dur: Math.max(0.06, from.distanceTo(dest) / speed), hit: !!ev.monsterId, arc, weapon });
-      }
-    }
   }
 
   /** Pulsing red danger zones under telegraphed monster strikes. */
@@ -635,7 +688,8 @@ export class GameEngine {
   }
 
   private processVisualEvents(events: SimEvent[]): void {
-    for (const ev of events) {
+    const shotsThisFrame = new Set<string>();
+    for (let ev of events) {
       const isLocal = ev.playerId === this.localPlayerId || ev.targetId === this.localPlayerId;
       switch (ev.type) {
         case 'jump':
@@ -691,12 +745,47 @@ export class GameEngine {
             vibrate([70, 40, 90]);
           }
           break;
-        case 'harpoon':
-          if (ev.weapon === 'shotgun' || ev.weapon === 'assault') SoundEngine.playStrike();
-          else if (ev.weapon === 'flare') SoundEngine.playVentWarn();
-          else SoundEngine.playHarpoon();
-          this.launchHarpoon(ev);
+        case 'harpoon': {
+          const mine = ev.playerId === this.localPlayerId;
+          const weapon = ev.weapon ?? 'harpoon';
+          // one sound / flash / kick per trigger pull (a burst or a cone sends several shot events)
+          const first = !shotsThisFrame.has(ev.playerId ?? '');
+          shotsThisFrame.add(ev.playerId ?? '');
+          if (first) {
+            if (weapon === 'shotgun' || weapon === 'assault') SoundEngine.playStrike();
+            else if (weapon === 'flare') SoundEngine.playVentWarn();
+            else SoundEngine.playHarpoon();
+          }
+          const shooter = ev.playerId ? this.avatars.get(ev.playerId) : undefined;
+          const firstPerson = mine && this.cameraController.viewMode === 'first';
+          let fromMuzzle = false;
+          if (firstPerson && this.viewModel.visible) {
+            const m = this.viewModel.getObjectByName('muzzle');
+            if (m) {
+              m.getWorldPosition(this.tmpMuzzle);
+              fromMuzzle = true;
+            }
+            if (first) this.viewKick = 1;
+          } else if (shooter) {
+            fromMuzzle = shooter.muzzleWorld(this.tmpMuzzle);
+            if (first) shooter.fireKick();
+          }
+          if (fromMuzzle) {
+            ev = { ...ev, x: this.tmpMuzzle.x, y: this.tmpMuzzle.y, z: this.tmpMuzzle.z };
+            if (first) {
+              const big = weapon === 'shotgun' || weapon === 'flare';
+              this.fx.muzzleFlash(this.tmpMuzzle, weapon, firstPerson ? 0.5 : big ? 1.5 : 1.0);
+              const yaw = firstPerson ? this.cameraController.yaw : shooter?.group.rotation.y ?? 0;
+              this.fx.eject(this.tmpMuzzle, yaw, weapon, this.cameraController.camera.position);
+            }
+          }
+          if (mine && first) {
+            if (weapon === 'shotgun' || weapon === 'assault') this.cameraController.triggerShake(weapon === 'shotgun' ? 0.16 : 0.08);
+            this.onLocalShot?.(!!ev.monsterId);
+          }
+          this.fx.fire(ev);
           break;
+        }
         case 'bait':
           this.addGlow(ev.x, 0.35, ev.z, '#ff9a3c', 2.4, ev.dir ?? 6, true);
           break;
@@ -708,6 +797,22 @@ export class GameEngine {
           break;
         case 'creature':
           this.particles.emitSplash(ev.x, 0, ev.z, 14, 0.8);
+          break;
+        case 'close_call':
+          if (isLocal) {
+            SoundEngine.playUiSelect();
+            this.cameraController.triggerShake(0.18);
+          }
+          this.particles.emitDust(ev.x, ev.y + 0.5, ev.z, 10);
+          break;
+        case 'combo':
+          if (isLocal) SoundEngine.playCheckpoint();
+          break;
+        case 'reload':
+          if (isLocal) SoundEngine.playPowerDown();
+          break;
+        case 'weapon_switch':
+          if (isLocal) SoundEngine.playUiClick();
           break;
         case 'beast_rise':
           SoundEngine.playSerpentRise(1.3);

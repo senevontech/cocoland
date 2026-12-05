@@ -10,6 +10,28 @@ export class InputCollector {
   private cleanupFns: Array<() => void> = [];
 
   private keyboardScoreboard = false;
+  /** Right mouse held: aim mode */
+  private mouseAim = false;
+  /** Left mouse held while aiming: keep firing */
+  private mouseFire = false;
+  /** Weapon switch asked for since the last read: a slot (1-6) or a step through the list */
+  private switchSlot: number | null = null;
+  private switchStep = 0;
+  private lastWheel = 0;
+
+  /** Read (and clear) a pending weapon switch: slot number 1-6, or a step of +1 / -1 */
+  public takeWeaponSwitch(): { slot: number | null; step: number } {
+    const out = { slot: this.switchSlot, step: this.switchStep + touchState.weaponStep };
+    this.switchSlot = null;
+    this.switchStep = 0;
+    touchState.weaponStep = 0;
+    return out;
+  }
+
+  /** Aim mode: right mouse held, or the AIM button toggled on a touch screen */
+  public get aiming(): boolean {
+    return this.mouseAim || touchState.aiming;
+  }
 
   public get scoreboardVisible(): boolean {
     return this.keyboardScoreboard || touchState.scoreboard;
@@ -34,6 +56,9 @@ export class InputCollector {
       if ((e.code === 'KeyQ' || e.code === 'KeyF') && !e.repeat) {
         this.harpoonQueued = true;
       }
+      // number keys pick a weapon from what you carry
+      const digit = /^Digit([1-6])$/.exec(e.code);
+      if (digit && !e.repeat) this.switchSlot = Number(digit[1]);
       this.keys.add(e.code);
     };
 
@@ -47,8 +72,26 @@ export class InputCollector {
 
     const onMouseDown = (e: MouseEvent) => {
       if (document.pointerLockElement !== canvas) return;
-      if (e.button === 0) this.shoveQueued = true;
-      if (e.button === 2) this.harpoonQueued = true;
+      // left button: fire while aiming, shove otherwise; right button (held): aim
+      if (e.button === 0) {
+        if (this.mouseAim) {
+          this.harpoonQueued = true;
+          this.mouseFire = true;
+        } else this.shoveQueued = true;
+      }
+      if (e.button === 2) this.mouseAim = true;
+    };
+    const onMouseUp = (e: MouseEvent) => {
+      if (e.button === 2) this.mouseAim = false;
+      if (e.button === 0) this.mouseFire = false;
+    };
+    // mouse wheel steps through your weapons (one step per notch, not a flood from a trackpad)
+    const onWheel = (e: WheelEvent) => {
+      if (document.pointerLockElement !== canvas || Math.abs(e.deltaY) < 4) return;
+      const now = performance.now();
+      if (now - this.lastWheel < 140) return;
+      this.lastWheel = now;
+      this.switchStep += e.deltaY > 0 ? 1 : -1;
     };
     const onContextMenu = (e: MouseEvent) => {
       if (document.pointerLockElement === canvas) e.preventDefault();
@@ -57,12 +100,16 @@ export class InputCollector {
     const onBlur = () => {
       this.keys.clear();
       this.keyboardScoreboard = false;
+      this.mouseAim = false;
+      this.mouseFire = false;
     };
 
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
     window.addEventListener('blur', onBlur);
     canvas.addEventListener('mousedown', onMouseDown);
+    window.addEventListener('mouseup', onMouseUp);
+    window.addEventListener('wheel', onWheel, { passive: true });
     canvas.addEventListener('contextmenu', onContextMenu);
 
     this.cleanupFns = [
@@ -70,6 +117,8 @@ export class InputCollector {
       () => window.removeEventListener('keyup', onKeyUp),
       () => window.removeEventListener('blur', onBlur),
       () => canvas.removeEventListener('mousedown', onMouseDown),
+      () => window.removeEventListener('mouseup', onMouseUp),
+      () => window.removeEventListener('wheel', onWheel),
       () => canvas.removeEventListener('contextmenu', onContextMenu),
     ];
 
@@ -99,7 +148,9 @@ export class InputCollector {
 
     const jump = this.jumpQueued || this.keys.has('Space') || touchState.jumpQueued;
     const shove = this.shoveQueued || touchState.shoveQueued;
-    const harpoon = this.harpoonQueued || touchState.harpoonQueued;
+    // a tap fires once; holding the trigger keeps firing (the weapon's rate, until the magazine is empty)
+    const held = this.keys.has('KeyQ') || this.keys.has('KeyF') || (this.mouseFire && this.mouseAim) || touchState.fireHeld;
+    const harpoon = this.harpoonQueued || touchState.harpoonQueued || held;
     this.jumpQueued = false;
     this.shoveQueued = false;
     this.harpoonQueued = false;
@@ -107,7 +158,13 @@ export class InputCollector {
     touchState.jumpQueued = false;
     touchState.shoveQueued = false;
 
-    const sprint = this.keys.has('ShiftLeft') || this.keys.has('ShiftRight') || touchSprint;
+    let sprint = this.keys.has('ShiftLeft') || this.keys.has('ShiftRight') || touchSprint;
+    // aiming: careful steps, no sprinting
+    if (this.aiming) {
+      moveX *= 0.55;
+      moveZ *= 0.55;
+      sprint = false;
+    }
 
     return {
       seq: this.seq,

@@ -109,3 +109,13 @@ To achieve realistic 3D visuals at steady 60 FPS even on modest laptops:
 4. **Shadow Map Discipline**: One `DirectionalLight` with `2048x2048` shadow map (`PCFSoftShadowMap`), tightly bounded shadow camera centered around the lake course.
 5. **Pooled Particles**: Pre-allocated instanced or sprite particle pool (max 180 active droplets) for water splashes and monster lunges — zero per-frame GC allocations.
 6. **Pixel Ratio Cap**: `renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2))` and automatic quality toggle (`High` / `Balanced`).
+
+---
+
+## 6. Hunting & Progression
+
+- **Weapons** (`shared/weapons.ts`): harpoon, spear gun, bait, shotgun, flare gun, assault gun. One per player, chosen in the menu, unlocked by level. Weapons only hit creatures. The simulation (`processWeapons`) handles single / cone / area / throw patterns.
+- **Hunting**: lake creatures (fish shoals, +5), tall men / grinners (stun; 7 damage inside 8 s = takedown, +100), the legendary beast (surfaces once per match, 30 HP, +300 to the final hit), the leviathan (each hit stalls it; 60 damage drives it off, +150 final hit, +40 to everyone who helped).
+- **Feel**: close calls (jump a wave, escape a giant, dodge a slam: +5, slow motion offline), combo streaks (milestones pay bounty), R = instant retry offline.
+- **Progress** (`client/progress/`): XP and levels, lifetime stats, personal bests and medals per course and mode, relic codex, three weekly challenges (same for everyone, rotate on Mondays), personal-best ghost (this device), Daily Lake (same seed for everyone each day, leaderboard).
+- **Storage**: this device (localStorage), synced to the Senevon account when signed in (`client/progress/cloud.ts`, tables in 7games `supabase/cocoland.sql`). Two copies are merged so nothing is lost: highest XP and stats, fastest times, best medals, every codex entry.

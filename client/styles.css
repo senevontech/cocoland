@@ -784,9 +784,14 @@ select option { background: #fff; color: var(--lime-ink); }
 }
 
 .crosshair {
-  position: relative;
+  /* exactly the centre of the screen: that's where the aim ray goes, whatever else the HUD shows */
+  position: fixed;
+  left: 50%;
+  top: 50%;
   width: 14px;
   height: 14px;
+  margin: -7px 0 0 -7px;
+  pointer-events: none;
 }
 .crosshair::before,
 .crosshair::after {
@@ -1688,7 +1693,7 @@ body {
 
 .hero-mark {
   margin: clamp(4px, 2.4vh, 32px) 0 0;
-  font-size: min(13vh, 7.4vw);
+  font-size: min(11.5vh, 7vw);
   font-weight: 900;
   line-height: 0.84;
   letter-spacing: -0.06em;
@@ -1746,8 +1751,11 @@ body {
 
 .hero-cta {
   display: grid;
+  /* Start match and the Daily Lake share one row: the hero column must fit without scrolling */
+  grid-template-columns: minmax(0, 1fr) auto;
   gap: clamp(8px, 1.4vh, 14px);
 }
+.hero-cta > :not(.btn-xl):not(.btn-daily) { grid-column: 1 / -1; }
 .btn-xl {
   width: 100%;
   height: clamp(56px, 10vh, 96px);
@@ -2247,3 +2255,269 @@ body {
 .hud-stat .s.bounty b { color: #ffcf3a; }
 .touch-hud .hud-relics { width: 130px; padding: 5px 9px 7px; }
 .touch-hud .relic-gems i { width: 9px; height: 9px; }
+
+/* --------------------------------------------------------------------------
+   Loadout: weapon picker + level
+   -------------------------------------------------------------------------- */
+.hero-loadout { display: grid; gap: clamp(6px, 1vh, 10px); }
+.loadout-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
+.loadout-head .msec-label { margin: 0; }
+.level-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-family: var(--mono);
+  font-size: 0.7rem;
+  color: var(--text-2);
+}
+.level-chip b { font-family: var(--font); font-size: 0.95rem; font-weight: 900; color: var(--text); }
+.level-chip i {
+  position: relative;
+  width: 70px;
+  height: 6px;
+  background: var(--line-2);
+}
+.level-chip i::after {
+  content: '';
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: var(--p);
+  background: var(--lime-ink);
+}
+.weapon-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+.wpn {
+  display: grid;
+  gap: 2px;
+  padding: clamp(6px, 1vh, 10px) 10px;
+  text-align: left;
+  border: 1px solid var(--line-2);
+  background: rgba(255, 255, 255, 0.3);
+  color: var(--text);
+  cursor: pointer;
+  transition: background 0.15s;
+}
+.wpn:hover:not(:disabled) { background: rgba(255, 255, 255, 0.55); }
+.wpn b { font-size: clamp(0.8rem, 1.7vh, 0.95rem); font-weight: 900; letter-spacing: -0.02em; text-transform: uppercase; }
+.wpn span { font-size: clamp(0.62rem, 1.3vh, 0.72rem); color: var(--text-2); line-height: 1.2; }
+.wpn.active { background: var(--lime-ink); border-color: var(--lime-ink); color: var(--lime); }
+.wpn.active span { color: rgba(149, 255, 0, 0.72); }
+.wpn.locked { opacity: 0.45; cursor: not-allowed; border-style: dashed; }
+.cweapons .seg { font-size: 0.66rem; padding: 0 2px; height: 28px; }
+.cweapons .seg:disabled { opacity: 0.4; }
+
+@media (max-height: 960px) {
+  .hero-sub { display: none; }
+}
+@media (max-height: 700px) {
+  .wpn span { display: none; }
+}
+
+/* --------------------------------------------------------------------------
+   Combo counter + retry hint
+   -------------------------------------------------------------------------- */
+.combo {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  font-weight: 900;
+  color: var(--text);
+  text-shadow: var(--hud-shadow-lg, 0 2px 12px rgba(0, 0, 0, 0.5));
+}
+.combo[hidden] { display: none; }
+.combo b { font-size: clamp(1.4rem, 3.4vh, 2.2rem); letter-spacing: -0.04em; font-variant-numeric: tabular-nums; }
+.combo span { font-family: var(--mono); font-size: 0.66rem; letter-spacing: 0.16em; text-transform: uppercase; opacity: 0.8; }
+.combo.hot b { color: #ffcf3a; }
+.combo.pop { animation: combo-pop 0.28s var(--ease); }
+@keyframes combo-pop {
+  0% { transform: scale(1.35); }
+  100% { transform: scale(1); }
+}
+.key-hint {
+  margin-left: 6px;
+  min-width: 20px;
+  height: 20px;
+  line-height: 18px;
+  font-size: 0.62rem;
+  color: inherit;
+  border-color: currentColor;
+  background: transparent;
+  vertical-align: 2px;
+}
+
+/* --------------------------------------------------------------------------
+   Progress: summary, medals, weekly challenges, Daily Lake
+   -------------------------------------------------------------------------- */
+.medal {
+  display: inline-block;
+  width: 0.8em;
+  height: 0.8em;
+  border-radius: 50%;
+  vertical-align: 0.02em;
+  box-shadow: inset 0 0 0 2px rgba(0, 0, 0, 0.25);
+}
+.medal.gold { background: #ffcf3a; }
+.medal.silver { background: #d6dde3; }
+.medal.bronze { background: #d08a4a; }
+
+.summary {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr);
+  gap: 18px 28px;
+  padding: 18px 32px;
+  border-bottom: 2px solid var(--text);
+}
+.summary-xp { display: grid; gap: 8px; align-content: start; }
+.summary-gain { font-size: clamp(1.8rem, 5vh, 3rem); font-weight: 900; letter-spacing: -0.05em; line-height: 1; }
+.level-up {
+  justify-self: start;
+  padding: 3px 10px;
+  background: var(--lime-ink);
+  color: var(--lime);
+  font-weight: 900;
+  font-size: 0.8rem;
+  text-transform: uppercase;
+  animation: combo-pop 0.4s var(--ease);
+}
+.summary-breakdown { margin: 0; padding: 0; list-style: none; font-size: 0.8rem; color: var(--text-2); }
+.summary-breakdown li { display: flex; justify-content: space-between; gap: 10px; padding: 2px 0; border-bottom: 1px solid var(--line); }
+.summary-breakdown b { color: var(--text); font-variant-numeric: tabular-nums; }
+.summary-lines { margin: 0; padding: 0; list-style: none; display: grid; gap: 8px; align-content: start; font-size: clamp(0.9rem, 2vh, 1.05rem); font-weight: 600; }
+.summary-lines span { color: var(--text-2); font-weight: 500; }
+.summary-lines .pb { font-size: 1.15em; font-weight: 900; }
+
+.daily-board { padding: 14px 32px; border-bottom: 2px solid var(--text); }
+.daily-board ol { margin: 6px 0 0; padding: 0; list-style: none; display: grid; gap: 2px; counter-reset: rank; }
+.daily-board li {
+  display: grid;
+  grid-template-columns: 2em minmax(0, 1fr) auto auto;
+  gap: 10px;
+  align-items: baseline;
+  padding: 4px 0;
+  border-bottom: 1px solid var(--line);
+  counter-increment: rank;
+  font-weight: 700;
+}
+.daily-board li::before { content: counter(rank); font-family: var(--mono); color: var(--text-3); }
+.daily-board li.me { background: var(--surface-3); }
+.daily-board li small { color: var(--text-2); font-weight: 500; }
+
+.btn-daily {
+  width: 100%;
+  height: clamp(40px, 5.6vh, 52px);
+  justify-content: flex-start;
+  gap: 12px;
+  border: 2px solid var(--text);
+}
+.btn-daily b { font-weight: 900; text-transform: uppercase; letter-spacing: -0.01em; }
+.btn-daily span:not(.arrow) { color: var(--text-2); font-weight: 500; font-size: 0.8rem; }
+.btn-daily .arrow { margin-left: auto; }
+
+.menu-config.is-offline { grid-template-rows: auto minmax(0, 1fr) minmax(0, 1.15fr) auto; }
+.weekly { padding-bottom: clamp(8px, 1.4vh, 14px); }
+.weekly ul { margin: 6px 0 0; padding: 0; list-style: none; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+.weekly li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 8px; font-size: clamp(0.7rem, 1.5vh, 0.82rem); font-weight: 700; }
+.weekly li i { grid-column: 1 / -1; grid-row: 2; position: relative; height: 4px; background: var(--line-2); }
+.weekly li i::after { content: ''; position: absolute; inset: 0 auto 0 0; width: var(--p); background: var(--lime-ink); }
+.weekly li b { font-family: var(--mono); font-size: 0.85em; }
+.weekly li.done { opacity: 0.6; }
+@media (max-height: 700px) { .weekly { display: none; } .menu-config.is-offline { grid-template-rows: minmax(0, 1fr) minmax(0, 1.15fr) auto; } }
+@media (max-width: 760px) { .summary { grid-template-columns: 1fr; } }
+
+/* Daily Lake: a compact block beside Start match */
+.hero-cta .btn-daily {
+  width: auto;
+  height: auto;
+  min-width: clamp(150px, 13vw, 210px);
+  display: grid;
+  grid-template-columns: auto auto;
+  grid-template-rows: auto auto;
+  align-content: center;
+  justify-content: space-between;
+  gap: 2px 12px;
+  padding: 0 clamp(12px, 1.2vw, 18px);
+  text-align: left;
+}
+.hero-cta .btn-daily b { grid-column: 1; grid-row: 1; font-size: clamp(0.9rem, 2vh, 1.1rem); }
+.hero-cta .btn-daily span:not(.arrow) { grid-column: 1; grid-row: 2; font-size: clamp(0.62rem, 1.3vh, 0.74rem); white-space: normal; line-height: 1.2; }
+.hero-cta .btn-daily .arrow { grid-column: 2; grid-row: 1 / 3; align-self: center; margin: 0; font-size: 1.2rem; }
+
+/* Hit marker: lime ✕ on a hit, a faint ring on a miss (centre of the screen, over the crosshair) */
+.hitmark {
+  position: fixed;
+  left: 50%;
+  top: 50%;
+  width: 34px;
+  height: 34px;
+  margin: -17px 0 0 -17px;
+  pointer-events: none;
+  opacity: 0;
+}
+.hitmark.hit {
+  opacity: 1;
+  background:
+    linear-gradient(45deg, transparent 44%, var(--lime) 44%, var(--lime) 56%, transparent 56%),
+    linear-gradient(-45deg, transparent 44%, var(--lime) 44%, var(--lime) 56%, transparent 56%);
+  -webkit-mask: radial-gradient(circle, transparent 7px, #000 8px);
+  mask: radial-gradient(circle, transparent 7px, #000 8px);
+  filter: drop-shadow(0 0 4px rgba(0, 0, 0, 0.6));
+  animation: hitmark 0.26s var(--ease) forwards;
+}
+.hitmark.miss {
+  opacity: 0.7;
+  border: 2px solid rgba(255, 255, 255, 0.7);
+  border-radius: 50%;
+  animation: hitmark 0.22s var(--ease) forwards;
+}
+@keyframes hitmark {
+  0% { transform: scale(1.4); }
+  100% { transform: scale(0.9); opacity: 0; }
+}
+.harpoon-meter.denied { animation: denied 0.3s ease; box-shadow: inset 0 0 0 1px var(--danger); }
+@keyframes denied {
+  20% { transform: translateX(-4px); }
+  40% { transform: translateX(4px); }
+  60% { transform: translateX(-3px); }
+  80% { transform: translateX(2px); }
+}
+
+/* Crosshair: only in aim mode */
+.crosshair { opacity: 0; transition: opacity 0.12s; }
+.crosshair.show { opacity: 1; }
+
+/* Touch AIM toggle, left of the weapon button */
+.tbtn-aim {
+  right: 172px;
+  bottom: 70px;
+  width: 58px;
+  height: 58px;
+  font-size: 0.5rem;
+}
+.tbtn-aim svg { width: 18px; height: 18px; }
+.tbtn-aim.on { background: var(--lime); border-color: var(--lime); color: var(--lime-ink); text-shadow: none; }
+
+/* Magazine: amber when low, lime refill while reloading */
+.shove-meter .row b.low { color: var(--warn); }
+.harpoon-meter .meter.reloading > div { background: var(--text-3); transition: transform 0.1s linear; }
+
+/* Weapons you carry (number keys / wheel switch) */
+.arsenal { display: flex; gap: 3px; flex-wrap: wrap; }
+.arsenal:empty { display: none; }
+.arsenal span {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 2px;
+  padding: 1px 4px;
+  font-family: var(--mono);
+  font-size: 0.52rem;
+  letter-spacing: 0.06em;
+  color: var(--text-3);
+  border: 1px solid var(--line-2);
+}
+.arsenal span b { font-size: 0.48rem; color: var(--text-3); font-weight: 600; }
+.arsenal span.on { color: var(--lime-ink); background: var(--lime); border-color: var(--lime); text-shadow: none; }
+.arsenal span.on b { color: var(--lime-ink); }
+.harpoon-meter { width: auto; min-width: 150px; }
+
+/* Touch: swap weapons (above the AIM toggle) */
+.tbtn-swap { right: 176px; bottom: 136px; width: 50px; height: 50px; font-size: 0.46rem; }
+.tbtn-swap svg { width: 16px; height: 16px; }

@@ -11,6 +11,8 @@
  *    its host starts it after MATCH_WAIT_MS (or when full) with bots in the empty seats.
  */
 import { BotController } from '@shared/botAI';
+import { botWeapon, unlockedWeapons } from '@shared/weapons';
+import { resolveWeaponSwitch } from './weaponSwitch';
 import { getMapDefinition, MAP_SUMMARIES } from '@shared/maps';
 import { MATCH_FILL_TO, MATCH_MAX_PLAYERS, MATCH_WAIT_MS, pickRotation } from '@shared/matchmaking';
 import {
@@ -117,7 +119,7 @@ export class OnlineSession {
   private gAccum = 0;
   private sendAccum = 0;
   private snapAt = 0;
-  private edges = { jump: false, shove: false, harpoon: false };
+  private edges: { jump: boolean; shove: boolean; harpoon: boolean; aim?: [number, number, number] } = { jump: false, shove: false, harpoon: false };
   private holdSince = 0;
   private forceHost = false;
   private activeMode: GameMode = 'race_survival';
@@ -133,6 +135,13 @@ export class OnlineSession {
     private readonly engine: GameEngine,
     private readonly callbacks: OnlineCallbacks
   ) {}
+
+  /** Hunting weapon this player starts online matches with (set from the loadout) */
+  public weapon = 'harpoon';
+  /** Player level: decides which weapons they carry */
+  public level = 1;
+  /** Weapon the player asked to have in hand (number keys / wheel / swap button) */
+  private wantWeapon: string | undefined;
 
   public get localPlayerId(): string | null {
     return this.room?.clientId ?? null;
@@ -159,7 +168,7 @@ export class OnlineSession {
     botDifficulty: BotDifficulty;
   }): void {
     this.leaveRoom();
-    this.me = { userId: opts.userId, name: opts.name, color: opts.color };
+    this.me = { userId: opts.userId, name: opts.name, color: opts.color, weapon: this.weapon, level: this.level };
     const settings: RoomSettings = {
       kind: 'room',
       mode: opts.mode,
@@ -172,14 +181,14 @@ export class OnlineSession {
 
   public joinRoom(code: string, userId: string | null, name: string, color: string): void {
     this.leaveRoom();
-    this.me = { userId, name, color };
+    this.me = { userId, name, color, weapon: this.weapon, level: this.level };
     this.openRoom((ev) => RoomChannel.join(code, this.me, ev));
   }
 
   /** Online multiplayer: find a public match (or open one and wait for players). */
   public quickPlay(userId: string | null, name: string, color: string): void {
     this.leaveRoom();
-    this.me = { userId, name, color };
+    this.me = { userId, name, color, weapon: this.weapon, level: this.level };
     this.callbacks.onQueueUpdate({ phase: 'searching', players: [], closesAt: null, mode: null, mapId: null });
     const mm = new Matchmaker({
       onHost: () => {
@@ -283,6 +292,7 @@ export class OnlineSession {
           jump: input.jump || !!prev?.jump,
           shove: input.shove || !!prev?.shove,
           harpoon: !!input.harpoon || !!prev?.harpoon,
+          aim: input.aim ?? (prev?.harpoon ? prev.aim : undefined),
         });
       },
     };
@@ -396,7 +406,9 @@ export class OnlineSession {
 
     const seed = Math.floor(Math.random() * 900000) + 1000;
     const map = getMapDefinition(s.mapId, seed);
-    const configs: PlayerInitConfig[] = room.players.map((p) => ({ id: p.clientId, name: p.name, color: p.color, isBot: false }));
+    const configs: PlayerInitConfig[] = room.players.map((p) => ({
+      id: p.clientId, name: p.name, color: p.color, isBot: false, weapon: p.weapon, weapons: unlockedWeapons(p.level),
+    }));
     const bots = s.kind === 'mm' ? Math.max(0, MATCH_FILL_TO - configs.length) : Math.max(0, Math.min(s.botCount, MATCH_MAX_PLAYERS - configs.length));
     for (let i = 0; i < bots; i++) {
       configs.push({
@@ -405,6 +417,7 @@ export class OnlineSession {
         color: BOT_COLORS[i % BOT_COLORS.length],
         isBot: true,
         botDifficulty: s.botDifficulty,
+        weapon: botWeapon(s.botDifficulty, i),
       });
     }
 
@@ -446,7 +459,12 @@ export class OnlineSession {
     while (this.accumulator >= FIXED_DT) {
       this.accumulator -= FIXED_DT;
       const inputs = new Map<string, PlayerInput>();
-      inputs.set(room.clientId, this.inputs.sample(this.engine.cameraController.yaw));
+      const mine = this.inputs.sample(this.engine.cameraController.yaw);
+      this.wantWeapon = resolveWeaponSwitch(sim.players.find((p) => p.id === room.clientId), this.wantWeapon, this.inputs.takeWeaponSwitch());
+      mine.weapon = this.wantWeapon;
+      this.engine.cameraController.aiming = this.inputs.aiming;
+      if (mine.harpoon && this.inputs.aiming) mine.aim = this.engine.aimPoint();
+      inputs.set(room.clientId, mine);
       for (const p of sim.players) {
         if (p.isBot) inputs.set(p.id, this.botAI.computeInput(sim, p, FIXED_DT));
         else if (p.id !== room.clientId) inputs.set(p.id, this.remoteInputs.get(p.id) ?? idleInput());
@@ -586,14 +604,21 @@ export class OnlineSession {
     const room = this.room;
     const mine = g.players[this.localIdx];
     const raw = this.inputs.sample(this.engine.cameraController.yaw);
+    this.wantWeapon = resolveWeaponSwitch(g.players[this.localIdx], this.wantWeapon, this.inputs.takeWeaponSwitch());
     this.edges.jump ||= raw.jump;
     this.edges.shove ||= raw.shove;
-    this.edges.harpoon ||= !!raw.harpoon;
+    this.engine.cameraController.aiming = this.inputs.aiming;
+    if (raw.harpoon) {
+      // remember where the crosshair was when the trigger was pulled (hip-fire sends none)
+      this.edges.harpoon = true;
+      this.edges.aim = this.inputs.aiming ? this.engine.aimPoint() : undefined;
+    }
     const local: SimEvent[] = [];
 
     // my runner moves now; shoves and harpoons are the host's call, so they aren't predicted
     this.gAccum += dt;
-    const myInput: PlayerInput = { ...raw, shove: false, harpoon: false };
+    // (weapon switches are the host's to make: no local prediction, so the weapon never flickers)
+    const myInput: PlayerInput = { ...raw, shove: false, harpoon: false, weapon: undefined };
     while (this.gAccum >= FIXED_DT) {
       this.gAccum -= FIXED_DT;
       const inputs = new Map<string, PlayerInput>();
@@ -606,7 +631,7 @@ export class OnlineSession {
     this.sendAccum += dt;
     if (room && mine && this.sendAccum >= 1 / GUEST_SEND_HZ) {
       this.sendAccum = 0;
-      const input = quantizeInput({ ...raw, jump: this.edges.jump || raw.jump, shove: this.edges.shove, harpoon: this.edges.harpoon });
+      const input = quantizeInput({ ...raw, jump: this.edges.jump || raw.jump, shove: this.edges.shove, harpoon: this.edges.harpoon, aim: this.edges.harpoon ? this.edges.aim : undefined, weapon: this.wantWeapon });
       room.sendInput(input, mine.status === 'alive' ? packKinematics(mine) : undefined);
       this.edges = { jump: false, shove: false, harpoon: false };
     }
@@ -657,6 +682,7 @@ export class OnlineSession {
   private beginMatch(map: MapDefinition, mode: GameMode, players: PlayerState[], monsters: MonsterState[]): void {
     this.stopRender();
     this.inMatch = true;
+    this.wantWeapon = undefined;
     this.roomPlayed = true;
     this.endedEmitted = false;
     this.lastWaveAnnounced = 0;
@@ -697,6 +723,7 @@ export class OnlineSession {
   };
 
   private announce(events: SimEvent[], localId: string | null, wave: number): void {
+    if (localId && events.length) this.callbacks.onEvents?.(events, localId);
     for (const ev of events) {
       const banner = bannerForEvent(ev, localId);
       if (banner) this.callbacks.onBanner(...banner);

@@ -32,7 +32,7 @@ const PLAYER_KEYS = [
   'coyoteTimer', 'jumpBufferTimer', 'shoveCooldown', 'shoveAnimTimer', 'stunTimer', 'catchTimer',
   'respawnTimer', 'checkpointIndex', 'checkpointX', 'checkpointY', 'checkpointZ', 'finishTime',
   'maxProgressZ', 'survivalTime', 'deaths', 'shovesLanded', 'health', 'sinceHurt', 'hurtGrace',
-  'harpoonCooldown', 'swimming', 'lastProcessedInputSeq', 'relicMask', 'bounty', 'huntBuff', 'tideHit', 'bossDamage',
+  'harpoonCooldown', 'swimming', 'lastProcessedInputSeq', 'relicMask', 'bounty', 'huntBuff', 'tideHit', 'bossDamage', 'combo', 'bestCombo', 'comboSlab', 'ammo', 'reloadTimer', 'weapon', 'mags', 'switchTimer',
 ] as const satisfies readonly (keyof PlayerState)[];
 
 /** What a guest reports about its own runner */
@@ -193,6 +193,8 @@ export function quantizeInput(input: PlayerInput): PlayerInput {
     sprint: input.sprint,
     shove: input.shove,
     harpoon: !!input.harpoon,
+    weapon: input.weapon,
+    aim: input.aim ? [Math.round(input.aim[0] * 20) / 20, Math.round(input.aim[1] * 20) / 20, Math.round(input.aim[2] * 20) / 20] : undefined,
   };
 }
 
