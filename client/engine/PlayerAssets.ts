@@ -3,7 +3,8 @@ import { createGLTFLoader } from './TallManAssets';
 
 /**
  * Claymation player built in Blender (E:\s15\3Ds\models\cocoland\Player\player-clayman.blend, from
- * player_model.png): a tall, skinny plasticine figure with googly eyes, a wide grin, long arms and big feet.
+ * player_model.png): a tall plasticine figure of normal build (reshaped in player-clayman-normal.blend:
+ * fuller torso, limbs and neck, slightly bigger hands and feet) with googly eyes and a wide grin.
  * One skinned mesh (Body) on a 42-bone skeleton, posed procedurally by AvatarMesh (no baked clips).
  *   Bones (glTF strips the dots: "thigh.L" -> "thighL"): hips, spine, chest, neck, head, jaw,
  *   shoulder/upper_arm/forearm/hand + index/middle/ring/pinky 1-2 + thumb1-2 (L/R), thigh/shin/foot/toes (L/R).
